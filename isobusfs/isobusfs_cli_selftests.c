@@ -4210,7 +4210,11 @@ void isobusfs_cli_run_self_tests(struct isobusfs_priv *priv)
 				       ret ? "FAILED" : "PASSED");
 				test_skipped = false;
 				current_test++;
-				priv->state = ISOBUSFS_CLI_STATE_SELFTEST;
+				/* if the test stopped the run, let the event loop wait */
+				if (priv->run_selftest)
+					priv->state = ISOBUSFS_CLI_STATE_SELFTEST;
+				else
+					priv->state = ISOBUSFS_CLI_STATE_IDLE;
 			}
 		} else {
 			pr_int("All tests completed.\n");
