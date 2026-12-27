@@ -2303,9 +2303,9 @@ test_fail:
  *   start, not the one it changed to.
  *
  * The test sends from the two addresses without an address claim. So it
- * runs on vcan or vxcan, and on another CAN interface only with
- * "selftest --force", for a bus where the two addresses are free. It needs
- * a static client address (-a); with a NAME it is skipped.
+ * runs on vcan or vxcan, and on another CAN interface only with --force,
+ * for a bus where the two addresses are free. It needs a static client
+ * address (-a); with a NAME it is skipped.
  *
  * Another server can fail this test and still follow the standard: the
  * handle numbers and "In use" for a volume that is only marked as used are
@@ -2627,7 +2627,7 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 
 		if (!priv->selftest_force &&
 		    !isobusfs_cli_test_cr_virtual(priv)) {
-			pr_int("client removal test skipped: it sends without an address claim; to run it on this interface, use \"selftest --force\"\n");
+			pr_int("client removal test skipped: it sends without an address claim; to run it on this interface, run the selftest with --force\n");
 			test_skipped = true;
 			goto done;
 		}
@@ -4183,6 +4183,7 @@ void isobusfs_cli_start_self_tests(struct isobusfs_priv *priv, bool force)
 	current_dir_entry_test = 0;
 	test_rd_kept = ISOBUSFS_FILE_HANDLE_ERROR;
 	priv->selftest_force = force;
+	priv->selftest_failures = 0;
 	priv->run_selftest = true;
 }
 
@@ -4209,6 +4210,8 @@ void isobusfs_cli_run_self_tests(struct isobusfs_priv *priv)
 				       test_skipped ? "SKIPPED" :
 				       ret ? "FAILED" : "PASSED");
 				test_skipped = false;
+				if (ret)
+					priv->selftest_failures++;
 				current_test++;
 				/* if the test stopped the run, let the event loop wait */
 				if (priv->run_selftest)
