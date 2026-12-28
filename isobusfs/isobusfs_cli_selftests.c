@@ -2285,6 +2285,9 @@ test_fail:
  * - B's open of A's file must get another handle than A's.
  * - B's open for writing of the file that A has open for writing must be
  *   "Access denied" (C.3.3.3).
+ * - B's exclusive open of a file that only A has open must be "Access denied",
+ *   too, and so must a plain open by B of the third file, which A has open
+ *   exclusively (C.3.3.3).
  * - B's read, seek and close with A's handle must be "Access denied", as B did
  *   not open it (C.3.4.3, C.3.5.3, C.3.7.2), and A can still read with it.
  * - B's read after A left must return the next word of its file: a server that
@@ -2292,8 +2295,8 @@ test_fail:
  *   B's old slot, and B gets an error for its own handle.
  * - B's read of A's file after A left must work: the server must close only
  *   A's handle of that file.
- * - B's open of the third file must get A's handle number, which shows that
- *   the server closed A's handle.
+ * - B's open of the third file after A left must work, and must get A's handle
+ *   number, which shows that the server closed A's handles.
  * - Once B closed its files, \\vol1 must be "Present", which shows that the
  *   server also closed A's own file and dropped A's use of the volume.
  * - A, back in its old slot, must have the current directory it had at the
@@ -2316,6 +2319,7 @@ test_fail:
 #define TEST_CR_PATH		"\\\\vol1\\dir1\\dir2\\file1k"
 /* opened for writing by A, and refused to B */
 #define TEST_CR_WRITE_PATH	"\\\\vol2\\rw_file"
+/* the third file: open exclusively by A, and opened by B once A left */
 #define TEST_CR_THIRD_PATH	"\\\\vol1\\dir1\\dir2\\file1m"
 #define TEST_CR_DIR		"\\\\vol1\\dir1"
 #define TEST_CR_VOLUME		"\\\\vol1"
@@ -2337,9 +2341,12 @@ enum isobusfs_cli_test_cr_step {
 	TEST_CR_A_OPEN,
 	TEST_CR_A_OPEN_OWN,
 	TEST_CR_A_OPEN_WRITE,
+	TEST_CR_A_OPEN_EXCLUSIVE,
 	TEST_CR_B_OPEN,
 	TEST_CR_B_OPEN_A_PATH,
 	TEST_CR_B_OPEN_WRITE,
+	TEST_CR_B_OPEN_EXCLUSIVE,
+	TEST_CR_B_OPEN_A_EXCLUSIVE,
 	TEST_CR_B_READ,
 	TEST_CR_B_READ_AGAIN,
 	TEST_CR_B_READ_HANDLE_A,
@@ -2364,9 +2371,12 @@ static const char * const test_cr_step_names[] = {
 	[TEST_CR_A_OPEN] = "open by A",
 	[TEST_CR_A_OPEN_OWN] = "open of its own file by A",
 	[TEST_CR_A_OPEN_WRITE] = "open for writing by A",
+	[TEST_CR_A_OPEN_EXCLUSIVE] = "exclusive open of the third file by A",
 	[TEST_CR_B_OPEN] = "open by B",
 	[TEST_CR_B_OPEN_A_PATH] = "open of A's file by B",
 	[TEST_CR_B_OPEN_WRITE] = "second open for writing by B",
+	[TEST_CR_B_OPEN_EXCLUSIVE] = "exclusive open of A's own file by B",
+	[TEST_CR_B_OPEN_A_EXCLUSIVE] = "open by B of the file A has open exclusively",
 	[TEST_CR_B_READ] = "read by B",
 	[TEST_CR_B_READ_AGAIN] = "repeated read by B",
 	[TEST_CR_B_READ_HANDLE_A] = "read by B with A's handle",
@@ -2591,7 +2601,7 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 	static int sock_a = -1, sock_b = -1;
 	static uint8_t handle_a, handle_b, handle_b_on_a, handle_third, tan;
 	/* all handles of A, closed if the test fails */
-	static uint8_t a_handles[3];
+	static uint8_t a_handles[4];
 	static unsigned int a_handle_count;
 	static bool started, b_open, b_on_a_open, third_open;
 	uint8_t buf[64];
@@ -2708,9 +2718,12 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 	case TEST_CR_A_OPEN:
 	case TEST_CR_A_OPEN_OWN:
 	case TEST_CR_A_OPEN_WRITE:
+	case TEST_CR_A_OPEN_EXCLUSIVE:
 	case TEST_CR_B_OPEN:
 	case TEST_CR_B_OPEN_A_PATH:
 	case TEST_CR_B_OPEN_WRITE:
+	case TEST_CR_B_OPEN_EXCLUSIVE:
+	case TEST_CR_B_OPEN_A_EXCLUSIVE:
 	case TEST_CR_B_OPEN_THIRD:
 		cg = ISOBUSFS_CG_FILE_ACCESS;
 		function = ISOBUSFS_FA_F_OPEN_FILE_RES;
@@ -2741,6 +2754,7 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 	case TEST_CR_A_OPEN:
 	case TEST_CR_A_OPEN_OWN:
 	case TEST_CR_A_OPEN_WRITE:
+	case TEST_CR_A_OPEN_EXCLUSIVE:
 	case TEST_CR_A_READ:
 	case TEST_CR_A_GET_CD_AGAIN:
 		sock = sock_a;
@@ -2770,6 +2784,8 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 	volume_status = buf[1];
 	error_code = is_volume ? buf[3] : buf[2];
 	expected_error = step == TEST_CR_B_OPEN_WRITE ||
+			 step == TEST_CR_B_OPEN_EXCLUSIVE ||
+			 step == TEST_CR_B_OPEN_A_EXCLUSIVE ||
 			 step == TEST_CR_B_READ_HANDLE_A ||
 			 step == TEST_CR_B_SEEK_HANDLE_A ||
 			 step == TEST_CR_B_CLOSE_HANDLE_A ?
@@ -2777,7 +2793,9 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 	if (error_code != expected_error) {
 		pr_err("client removal test failed: %s: error code %d, expected %d",
 		       test_cr_step_names[step], error_code, expected_error);
-		if (step == TEST_CR_B_OPEN_WRITE && !error_code)
+		if ((step == TEST_CR_B_OPEN_WRITE ||
+		     step == TEST_CR_B_OPEN_EXCLUSIVE ||
+		     step == TEST_CR_B_OPEN_A_EXCLUSIVE) && !error_code)
 			isobusfs_cli_test_cr_close(sock_b, ++tan,
 				((struct isobusfs_fa_openf_res *)buf)->handle);
 		ret = -EINVAL;
@@ -2798,6 +2816,7 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 	case TEST_CR_A_OPEN:
 	case TEST_CR_A_OPEN_OWN:
 	case TEST_CR_A_OPEN_WRITE:
+	case TEST_CR_A_OPEN_EXCLUSIVE:
 	case TEST_CR_B_OPEN:
 	case TEST_CR_B_OPEN_A_PATH:
 	case TEST_CR_B_OPEN_THIRD:
@@ -2875,6 +2894,15 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 	case TEST_CR_A_OPEN_WRITE:
 		a_handles[a_handle_count++] =
 			((struct isobusfs_fa_openf_res *)buf)->handle;
+		ret = isobusfs_cli_test_cr_open(sock_a, ++tan,
+						TEST_CR_THIRD_PATH,
+						ISOBUSFS_FA_OPEN_FILE_RO |
+						ISOBUSFS_FA_OPEN_EXCLUSIVE);
+		step = TEST_CR_A_OPEN_EXCLUSIVE;
+		break;
+	case TEST_CR_A_OPEN_EXCLUSIVE:
+		a_handles[a_handle_count++] =
+			((struct isobusfs_fa_openf_res *)buf)->handle;
 		ret = isobusfs_cli_test_cr_ccm(sock_b);
 		/* the TAN of A's last open, for another request */
 		if (!ret)
@@ -2905,6 +2933,19 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 		step = TEST_CR_B_OPEN_WRITE;
 		break;
 	case TEST_CR_B_OPEN_WRITE:
+		ret = isobusfs_cli_test_cr_open(sock_b, ++tan,
+						TEST_CR_A_OWN_PATH,
+						ISOBUSFS_FA_OPEN_FILE_RO |
+						ISOBUSFS_FA_OPEN_EXCLUSIVE);
+		step = TEST_CR_B_OPEN_EXCLUSIVE;
+		break;
+	case TEST_CR_B_OPEN_EXCLUSIVE:
+		ret = isobusfs_cli_test_cr_open(sock_b, ++tan,
+						TEST_CR_THIRD_PATH,
+						ISOBUSFS_FA_OPEN_FILE_RO);
+		step = TEST_CR_B_OPEN_A_EXCLUSIVE;
+		break;
+	case TEST_CR_B_OPEN_A_EXCLUSIVE:
 		ret = isobusfs_cli_test_cr_read(sock_b, ++tan, handle_b);
 		step = TEST_CR_B_READ;
 		break;
@@ -3727,8 +3768,9 @@ struct isobusfs_cli_test_sh_step {
 #define TEST_SH_PATH	"\\\\vol2\\sh_file"
 /* the same file, a hard link of isobusfs_create_test_dirs.sh */
 #define TEST_SH_LINK	"\\\\vol2\\sh_link"
-/* another file on the same volume */
+/* another file on the same volume, which no test empties */
 #define TEST_SH_OTHER	"\\\\vol2\\rw_file"
+#define TEST_SH_DIR	"\\\\vol2\\"
 #define TEST_SH_SLOTS	3
 #define TEST_SH_READ_SIZE	4
 /* TEST_SH_READ: no data to compare */
@@ -3758,8 +3800,10 @@ struct isobusfs_cli_test_sh_step {
  * the first is open (ISO/DIS 11783-13:2021 C.3.3.1, C.3.3.3), also by
  * another name, and leaves the file as it was. A write-only open is a
  * write access too, and it empties the file under the reader that still
- * has it open (C.3.3.1 example 5). The failure messages count the steps
- * from 1.
+ * has it open (C.3.3.1 example 5). An exclusive open (B.14 bit 4) of an
+ * open file is "Access denied", and so is any open of a file that is open
+ * exclusively (C.3.3.3); for a directory the flag is ignored (B.14). The
+ * failure messages count the steps from 1.
  */
 static const struct isobusfs_cli_test_sh_step test_sh_steps[] = {
 	TEST_SH_OPEN_STEP(0, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_WR, 0),
@@ -3819,6 +3863,70 @@ static const struct isobusfs_cli_test_sh_step test_sh_steps[] = {
 	/* reading with the append flag is no write access */
 	TEST_SH_OPEN_STEP(1, TEST_SH_PATH,
 			  ISOBUSFS_FA_OPEN_FILE_RO | ISOBUSFS_FA_OPEN_APPEND, 0),
+	TEST_SH_CLOSE_STEP(1),
+	TEST_SH_CLOSE_STEP(0),
+	TEST_SH_OPEN_STEP(0, TEST_SH_PATH,
+			  ISOBUSFS_FA_OPEN_FILE_RO | ISOBUSFS_FA_OPEN_EXCLUSIVE, 0),
+	TEST_SH_OPEN_STEP(1, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_RO,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	TEST_SH_OPEN_STEP(1, TEST_SH_LINK, ISOBUSFS_FA_OPEN_FILE_RO,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	/* an exclusive open of another file does not conflict */
+	TEST_SH_OPEN_STEP(1, TEST_SH_OTHER,
+			  ISOBUSFS_FA_OPEN_FILE_RO | ISOBUSFS_FA_OPEN_EXCLUSIVE, 0),
+	TEST_SH_CLOSE_STEP(1),
+	TEST_SH_CLOSE_STEP(0),
+	TEST_SH_OPEN_STEP(0, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_RO, 0),
+	TEST_SH_OPEN_STEP(1, TEST_SH_PATH,
+			  ISOBUSFS_FA_OPEN_FILE_RO | ISOBUSFS_FA_OPEN_EXCLUSIVE,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	/* the refused exclusive open left the file open for sharing */
+	TEST_SH_OPEN_STEP(1, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_RO, 0),
+	TEST_SH_CLOSE_STEP(1),
+	/* an exclusive open for writing conflicts with a reader, too */
+	TEST_SH_OPEN_STEP(1, TEST_SH_PATH,
+			  ISOBUSFS_FA_OPEN_FILE_WR | ISOBUSFS_FA_OPEN_EXCLUSIVE,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	TEST_SH_OPEN_STEP(1, TEST_SH_LINK,
+			  ISOBUSFS_FA_OPEN_FILE_WO | ISOBUSFS_FA_OPEN_APPEND |
+			  ISOBUSFS_FA_OPEN_EXCLUSIVE,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	TEST_SH_CLOSE_STEP(0),
+	TEST_SH_OPEN_STEP(0, TEST_SH_PATH,
+			  ISOBUSFS_FA_OPEN_FILE_WR | ISOBUSFS_FA_OPEN_EXCLUSIVE, 0),
+	TEST_SH_OPEN_STEP(1, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_RO,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	TEST_SH_CLOSE_STEP(0),
+	/* an exclusive open for reading conflicts with a writer, too */
+	TEST_SH_OPEN_STEP(0, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_WR, 0),
+	TEST_SH_OPEN_STEP(1, TEST_SH_PATH,
+			  ISOBUSFS_FA_OPEN_FILE_RO | ISOBUSFS_FA_OPEN_EXCLUSIVE,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	TEST_SH_CLOSE_STEP(0),
+	/* a write-only open can be exclusive, too */
+	TEST_SH_OPEN_STEP(0, TEST_SH_PATH,
+			  ISOBUSFS_FA_OPEN_FILE_WO | ISOBUSFS_FA_OPEN_EXCLUSIVE, 0),
+	TEST_SH_OPEN_STEP(1, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_RO,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	TEST_SH_CLOSE_STEP(0),
+	/* a write-only open that is refused does not empty the file */
+	TEST_SH_OPEN_STEP(0, TEST_SH_OTHER,
+			  ISOBUSFS_FA_OPEN_FILE_RO | ISOBUSFS_FA_OPEN_EXCLUSIVE, 0),
+	TEST_SH_OPEN_STEP(1, TEST_SH_OTHER, ISOBUSFS_FA_OPEN_FILE_WO,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	TEST_SH_READ_STEP(0, TEST_SH_READ_SIZE, TEST_SH_NO_CMP),
+	TEST_SH_CLOSE_STEP(0),
+	TEST_SH_OPEN_STEP(0, TEST_SH_OTHER, ISOBUSFS_FA_OPEN_FILE_RO, 0),
+	TEST_SH_OPEN_STEP(1, TEST_SH_OTHER,
+			  ISOBUSFS_FA_OPEN_FILE_WO | ISOBUSFS_FA_OPEN_EXCLUSIVE,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	TEST_SH_READ_STEP(0, TEST_SH_READ_SIZE, TEST_SH_NO_CMP),
+	TEST_SH_CLOSE_STEP(0),
+	/* two exclusive opens of a directory: the flag is ignored */
+	TEST_SH_OPEN_STEP(0, TEST_SH_DIR,
+			  ISOBUSFS_FA_OPEN_DIR | ISOBUSFS_FA_OPEN_EXCLUSIVE, 0),
+	TEST_SH_OPEN_STEP(1, TEST_SH_DIR,
+			  ISOBUSFS_FA_OPEN_DIR | ISOBUSFS_FA_OPEN_EXCLUSIVE, 0),
 	TEST_SH_CLOSE_STEP(1),
 	TEST_SH_CLOSE_STEP(0),
 };

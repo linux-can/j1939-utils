@@ -16,19 +16,26 @@
 #include "isobusfs_cmn_fa.h"
 
 /*
- * Whether a handle has the file of @st open for write access. The device
- * and inode find it also under another name: a link, another case on a
- * file system that ignores case, or another volume.
+ * Whether an open of the file of @st conflicts with a handle that has it
+ * open: a second write access, or an exclusive open on either side. The
+ * device and inode find the file also under another name: a link, another
+ * case on a file system that ignores case, or another volume.
  */
-static bool isobusfs_srv_is_open_for_write(struct isobusfs_srv_priv *priv,
-					   const struct stat *st)
+static bool isobusfs_srv_open_conflicts(struct isobusfs_srv_priv *priv,
+					const struct stat *st,
+					bool write_access, bool exclusive)
 {
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(priv->handles); i++) {
-		if (priv->handles[i].path && priv->handles[i].write_access &&
-		    priv->handles[i].dev == st->st_dev &&
-		    priv->handles[i].ino == st->st_ino)
+		struct isobusfs_srv_handles *hdl = &priv->handles[i];
+
+		if (!hdl->path || hdl->dev != st->st_dev ||
+		    hdl->ino != st->st_ino)
+			continue;
+
+		if (exclusive || hdl->exclusive ||
+		    (write_access && hdl->write_access))
 			return true;
 	}
 
@@ -550,6 +557,7 @@ static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 	struct stat file_stat;
 	bool truncate_file = false;
 	bool write_access;
+	bool exclusive;
 	int open_flags = 0;
 	int file_index;
 	int ret, fd;
@@ -586,6 +594,7 @@ static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 
 	write_access = (flags & ISOBUSFS_FA_OPEN_MASK) !=
 		       ISOBUSFS_FA_OPEN_FILE_RO;
+	exclusive = flags & ISOBUSFS_FA_OPEN_EXCLUSIVE;
 
 	/*
 	 * Each Open File gets its own file descriptor, so its own file
@@ -633,10 +642,13 @@ static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 	}
 
 	/*
-	 * C.3.3.3: a second write access to a file is "Access denied".
-	 * open() does not truncate; that comes last.
+	 * C.3.3.3: a second write access to a file is "Access denied", and
+	 * so is an exclusive open (B.14 bit 4) of a file that is open, or
+	 * any open of a file that is open exclusively. open() does not
+	 * truncate; that comes last.
 	 */
-	if (write_access && isobusfs_srv_is_open_for_write(priv, &file_stat)) {
+	if (isobusfs_srv_open_conflicts(priv, &file_stat, write_access,
+					exclusive)) {
 		close(fd);
 		return ISOBUSFS_ERR_ACCESS_DENIED;
 	}
@@ -659,6 +671,7 @@ static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 	/* cannot fail: all client slots of a new handle are free */
 	isobusfs_srv_add_client_to_file(&priv->handles[file_index], client);
 	priv->handles[file_index].write_access = write_access;
+	priv->handles[file_index].exclusive = exclusive;
 	priv->handles[file_index].dev = file_stat.st_dev;
 	priv->handles[file_index].ino = file_stat.st_ino;
 
