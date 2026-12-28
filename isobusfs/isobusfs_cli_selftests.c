@@ -696,6 +696,17 @@ static struct isobusfs_cli_test_of_path test_of_patterns[] = {
 	  ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND },
 	{ "\\\\novol\\new_dir", ISOBUSFS_FA_OPEN_DIR | ISOBUSFS_FA_CREATE_FILE_DIR,
 	  false, ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND },
+	/*
+	 * A FIFO is not a file. A plain open() of it waits for the other
+	 * end, so a server that opens it like that stops answering. The
+	 * write rows are on vol2: on vol1, which is not writeable, the server
+	 * refuses them before it opens the FIFO.
+	 */
+	{ "\\\\vol1\\vol2\\fifo", 0, false, ISOBUSFS_ERR_INVALID_ACCESS },
+	{ "\\\\vol2\\fifo", ISOBUSFS_FA_OPEN_FILE_WO, false,
+	  ISOBUSFS_ERR_INVALID_ACCESS },
+	{ "\\\\vol2\\fifo", ISOBUSFS_FA_OPEN_FILE_WR, false,
+	  ISOBUSFS_ERR_INVALID_ACCESS },
 	/* a volume that does not exist is "not found" for writing, too */
 	{ "\\\\novol\\file0", ISOBUSFS_FA_OPEN_FILE_WR, false,
 	  ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND },

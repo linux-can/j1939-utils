@@ -590,8 +590,14 @@ static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 	/*
 	 * Each Open File gets its own file descriptor, so its own file
 	 * pointer and access mode, also on a file that is already open.
+	 *
+	 * O_NONBLOCK: an open() of a FIFO would wait for its other end and
+	 * stop the whole server. The type is checked below on the opened
+	 * file, as a stat() before the open() could see another file. For a
+	 * regular file, O_NONBLOCK only makes open() fail instead of wait
+	 * when another process holds a lease on the file.
 	 */
-	fd = open(linux_path, open_flags);
+	fd = open(linux_path, open_flags | O_NONBLOCK);
 	if (fd < 0) {
 		switch (errno) {
 		case EACCES:
@@ -607,6 +613,9 @@ static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 			return ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND;
 		case ENOMEM:
 			return ISOBUSFS_ERR_OUT_OF_MEM;
+		case ENXIO:
+			/* a socket, or a FIFO for writing without a reader */
+			return ISOBUSFS_ERR_INVALID_ACCESS;
 		default:
 			return ISOBUSFS_ERR_OTHER;
 		}
