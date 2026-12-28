@@ -188,29 +188,11 @@ void isobusfs_srv_remove_client_from_handles(struct isobusfs_srv_priv *priv,
 					   struct isobusfs_srv_client *client)
 {
 	unsigned int handle;
-	unsigned int client_index;
 
+	/* the same release as Close File: closedir() and free() included */
 	for (handle = 0; handle < ARRAY_SIZE(priv->handles); handle++) {
-		struct isobusfs_srv_handles *hdl = &priv->handles[handle];
-
-		if (hdl->path == NULL)
-			continue;
-
-		for (client_index = 0; client_index < ARRAY_SIZE(hdl->clients); client_index++) {
-			if (hdl->clients[client_index] == client) {
-				hdl->clients[client_index] = NULL;
-				hdl->refcount--;
-
-				if (hdl->refcount == 0) {
-					close(hdl->fd);
-					free(hdl->pattern);
-					memset(hdl, 0, sizeof(*hdl));
-					priv->handles_count--;
-				}
-
-				break;
-			}
-		}
+		if (isobusfs_srv_get_client_handle(priv, client, handle))
+			isobusfs_srv_release_handle(priv, client, handle);
 	}
 }
 

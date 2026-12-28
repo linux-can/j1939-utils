@@ -89,6 +89,8 @@ struct isobusfs_priv {
 	struct isobusfs_cm_ccm ccm; /* file server status message */
 
 	bool run_selftest;
+	/* run the client removal test on any CAN interface */
+	bool selftest_force;
 
 	struct sockaddr_can sockname;
 	struct sockaddr_can peername;
@@ -196,7 +198,7 @@ int isobusfs_cli_send_and_register_fa_cf_event(struct isobusfs_priv *priv,
 					       void *ctx);
 
 /* isobusfs_cli_selftests.c */
-void isobusfs_cli_start_self_tests(struct isobusfs_priv *priv);
+void isobusfs_cli_start_self_tests(struct isobusfs_priv *priv, bool force);
 void isobusfs_cli_run_self_tests(struct isobusfs_priv *priv);
 
 /* isobusfs_cli_int.c */

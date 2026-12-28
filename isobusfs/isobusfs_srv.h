@@ -128,7 +128,6 @@ struct isobusfs_srv_priv {
 
 	/* client related variables */
 	struct isobusfs_srv_client clients[ISOBUSFS_SRV_MAX_CLIENTS];
-	int clients_count;
 	/*
 	 * client whose request with a TAN is being executed, NULL otherwise;
 	 * isobusfs_srv_sendto() keeps what it sends for this client

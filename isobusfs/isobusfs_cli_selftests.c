@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2023 Oleksij Rempel <linux@rempel-privat.de>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -9,13 +10,20 @@
 #include <stdio.h>
 #include <stdbool.h>
 #include <time.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <linux/ethtool.h>
+#include <linux/sockios.h>
 
 #include "isobusfs_cli.h"
 #include "isobusfs_cmn.h"
+#include "isobusfs_cmn_dh.h"
 #include "isobusfs_cmn_fa.h"
 
 size_t current_test;
 bool test_running;
+/* set by a test that cannot run in this setup */
+static bool test_skipped;
 struct timespec test_start_time;
 
 struct isobusfs_cli_test_case {
@@ -2090,6 +2098,700 @@ test_fail:
 	return ret;
 }
 
+/*
+ * Two more clients on their own sockets, at the two addresses after the
+ * client's own: A, then B, so that the server puts B into a slot after A's.
+ * A changes its current directory, marks \\vol1 as used by it, opens a file
+ * and one of its own and stays silent until the server drops it, while B
+ * opens another file, opens A's file too, reads from its own file before and
+ * after, reads A's file after, and opens a third one. Then A comes back. B's
+ * read after A left must return the next word of its file: a server that
+ * moves the clients in its table when one is removed leaves B's handles with
+ * B's old slot, and B gets an error for its own handle. B's open of A's file
+ * must get A's handle, as the server gives a client the handle of a file
+ * that is open already, and B's read of it after A left must still work: the
+ * server must drop only A from a handle it shares. B's open of the third
+ * file, after B closed A's file, must get that handle, which shows that the
+ * server dropped A from it. B's first open has the TAN of A's last open, and
+ * B repeats its first read with the same TAN, which must return the same
+ * word again: the server keeps the last request and response of each client
+ * apart. Once B closed its files, \\vol1 must be "Present", which shows that
+ * the server also closed A's own file and dropped A's use of the volume. A,
+ * back in its old slot, must have the current directory it had at the start,
+ * not the one it changed to.
+ *
+ * The test sends from the two addresses without an address claim. So it
+ * runs on vcan or vxcan, and on another CAN interface only with
+ * "selftest --force", for a bus where the two addresses are free. It needs
+ * a static client address (-a); with a NAME it is skipped.
+ *
+ * Another server can fail this test and still follow the standard: the
+ * handle numbers, the shared handle and "In use" for a volume that is only
+ * marked as used are choices of isobusfs-srv. The test also expects each
+ * Volume Status Response at the client that asked, as isobusfs-srv sends it.
+ * ISO/DIS 11783-13:2021, C.1.7 wants it at the global address when the
+ * request changed the status.
+ */
+#define TEST_CR_A_PATH		"\\\\vol1\\dir1\\dir2\\file0"
+/* A's own file, on \\vol1 too */
+#define TEST_CR_A_OWN_PATH	"\\\\vol1\\vol2\\file0"
+#define TEST_CR_PATH		"\\\\vol1\\dir1\\dir2\\file1k"
+#define TEST_CR_THIRD_PATH	"\\\\vol1\\dir1\\dir2\\file1m"
+#define TEST_CR_DIR		"\\\\vol1\\dir1"
+#define TEST_CR_VOLUME		"\\\\vol1"
+#define TEST_CR_READ_SIZE	4
+/*
+ * The server drops a client ISOBUSFS_CLIENT_TIMEOUT after its last
+ * message; it checks this on its periodic tasks, so give it 3 s more.
+ * The test takes this long.
+ */
+#define TEST_CR_SILENCE_MS	(ISOBUSFS_CLIENT_TIMEOUT + 3000)
+/* B keeps itself known meanwhile, well inside the timeout */
+#define TEST_CR_CCM_MS		1000
+#define TEST_CR_RESP_MS		5000
+
+enum isobusfs_cli_test_cr_step {
+	TEST_CR_A_GET_CD,
+	TEST_CR_A_CCD,
+	TEST_CR_A_VOLUME,
+	TEST_CR_A_OPEN,
+	TEST_CR_A_OPEN_OWN,
+	TEST_CR_B_OPEN,
+	TEST_CR_B_OPEN_SHARED,
+	TEST_CR_B_READ,
+	TEST_CR_B_READ_AGAIN,
+	TEST_CR_SILENCE,
+	TEST_CR_B_READ_AFTER,
+	TEST_CR_B_READ_SHARED,
+	TEST_CR_B_CLOSE_SHARED,
+	TEST_CR_B_OPEN_THIRD,
+	TEST_CR_B_CLOSE_THIRD,
+	TEST_CR_B_CLOSE,
+	TEST_CR_B_VOLUME,
+	TEST_CR_A_GET_CD_AGAIN,
+};
+
+static const char * const test_cr_step_names[] = {
+	[TEST_CR_A_GET_CD] = "current directory of A",
+	[TEST_CR_A_CCD] = "change of the current directory of A",
+	[TEST_CR_A_VOLUME] = "volume status request of A",
+	[TEST_CR_A_OPEN] = "open by A",
+	[TEST_CR_A_OPEN_OWN] = "open of its own file by A",
+	[TEST_CR_B_OPEN] = "open by B",
+	[TEST_CR_B_OPEN_SHARED] = "open of A's file by B",
+	[TEST_CR_B_READ] = "read by B",
+	[TEST_CR_B_READ_AGAIN] = "repeated read by B",
+	[TEST_CR_SILENCE] = "silence of A",
+	[TEST_CR_B_READ_AFTER] = "read by B after A left",
+	[TEST_CR_B_READ_SHARED] = "read of A's file by B after A left",
+	[TEST_CR_B_CLOSE_SHARED] = "close of A's file by B",
+	[TEST_CR_B_OPEN_THIRD] = "open of the third file by B",
+	[TEST_CR_B_CLOSE_THIRD] = "close of the third file by B",
+	[TEST_CR_B_CLOSE] = "close by B",
+	[TEST_CR_B_VOLUME] = "volume status request of B",
+	[TEST_CR_A_GET_CD_AGAIN] = "current directory of A after it came back",
+};
+
+static int isobusfs_cli_test_cr_sock(struct isobusfs_priv *priv,
+				     uint8_t addr)
+{
+	struct sockaddr_can sa = priv->sockname;
+	int sock, ret;
+
+	ret = libj1939_open_socket();
+	if (ret < 0)
+		return ret;
+	sock = ret;
+
+	sa.can_addr.j1939.name = J1939_NO_NAME;
+	sa.can_addr.j1939.addr = addr;
+	sa.can_addr.j1939.pgn = ISOBUSFS_PGN_FS_TO_CL;
+	ret = libj1939_bind_socket(sock, &sa);
+	if (ret < 0)
+		goto err;
+
+	ret = isobusfs_cmn_connect_socket(sock, &priv->peername);
+	if (ret < 0)
+		goto err;
+
+	if (fcntl(sock, F_SETFL, O_NONBLOCK) < 0) {
+		ret = -errno;
+		goto err;
+	}
+
+	return sock;
+
+err:
+	close(sock);
+	return ret;
+}
+
+static int isobusfs_cli_test_cr_ccm(int sock)
+{
+	struct isobusfs_cm_ccm ccm;
+
+	memset(&ccm, 0xff, sizeof(ccm));
+	ccm.fs_function =
+		isobusfs_cg_function_to_buf(ISOBUSFS_CG_CONNECTION_MANAGMENT,
+					    ISOBUSFS_CM_F_CC_MAINTENANCE);
+	ccm.version = 2;
+
+	return send(sock, &ccm, sizeof(ccm), 0) < 0 ? -errno : 0;
+}
+
+static int isobusfs_cli_test_cr_get_cd(int sock, uint8_t tan)
+{
+	struct isobusfs_dh_get_cd_req req;
+
+	memset(&req, 0xff, sizeof(req));
+	req.fs_function =
+		isobusfs_cg_function_to_buf(ISOBUSFS_CG_DIRECTORY_HANDLING,
+					    ISOBUSFS_DH_F_GET_CURRENT_DIR_REQ);
+	req.tan = tan;
+
+	return send(sock, &req, sizeof(req), 0) < 0 ? -errno : 0;
+}
+
+static int isobusfs_cli_test_cr_ccd(int sock, uint8_t tan)
+{
+	uint8_t buf[sizeof(struct isobusfs_dh_ccd_req) +
+		    sizeof(TEST_CR_DIR) - 1];
+	struct isobusfs_dh_ccd_req *req = (void *)buf;
+
+	req->fs_function =
+		isobusfs_cg_function_to_buf(ISOBUSFS_CG_DIRECTORY_HANDLING,
+					    ISOBUSFS_DH_F_CHANGE_CURRENT_DIR_REQ);
+	req->tan = tan;
+	req->name_len = htole16(sizeof(TEST_CR_DIR) - 1);
+	memcpy(req->name, TEST_CR_DIR, sizeof(TEST_CR_DIR) - 1);
+
+	return send(sock, buf, sizeof(buf), 0) < 0 ? -errno : 0;
+}
+
+static int isobusfs_cli_test_cr_volume(int sock, uint8_t mode)
+{
+	struct isobusfs_cm_vol_stat_req req;
+	size_t len = sizeof(TEST_CR_VOLUME) - 1;
+
+	req.fs_function =
+		isobusfs_cg_function_to_buf(ISOBUSFS_CG_CONNECTION_MANAGMENT,
+					    ISOBUSFS_CM_VOLUME_STATUS_REQ);
+	req.volume_mode = mode;
+	req.name_len = htole16(len);
+	memcpy(req.name, TEST_CR_VOLUME, len);
+
+	return send(sock, &req, sizeof(req) - sizeof(req.name) + len, 0) < 0 ?
+		-errno : 0;
+}
+
+static int isobusfs_cli_test_cr_open(int sock, uint8_t tan, const char *path)
+{
+	size_t len = strlen(path);
+	/* the longest of the paths */
+	uint8_t buf[sizeof(struct isobusfs_fa_openf_req) +
+		    sizeof(TEST_CR_THIRD_PATH) - 1];
+	struct isobusfs_fa_openf_req *req = (void *)buf;
+
+	req->fs_function =
+		isobusfs_cg_function_to_buf(ISOBUSFS_CG_FILE_ACCESS,
+					    ISOBUSFS_FA_F_OPEN_FILE_REQ);
+	req->tan = tan;
+	req->flags = ISOBUSFS_FA_OPEN_FILE_RO;
+	req->name_len = htole16(len);
+	memcpy(req->name, path, len);
+
+	return send(sock, buf, sizeof(*req) + len, 0) < 0 ? -errno : 0;
+}
+
+static int isobusfs_cli_test_cr_read(int sock, uint8_t tan, uint8_t handle)
+{
+	struct isobusfs_fa_readf_req req;
+
+	memset(&req, 0xff, sizeof(req));
+	req.fs_function =
+		isobusfs_cg_function_to_buf(ISOBUSFS_CG_FILE_ACCESS,
+					    ISOBUSFS_FA_F_READ_FILE_REQ);
+	req.tan = tan;
+	req.handle = handle;
+	req.count = htole16(TEST_CR_READ_SIZE);
+
+	return send(sock, &req, sizeof(req), 0) < 0 ? -errno : 0;
+}
+
+static int isobusfs_cli_test_cr_close(int sock, uint8_t tan, uint8_t handle)
+{
+	struct isobusfs_close_file_request req;
+
+	memset(&req, 0xff, sizeof(req));
+	req.fs_function =
+		isobusfs_cg_function_to_buf(ISOBUSFS_CG_FILE_ACCESS,
+					    ISOBUSFS_FA_F_CLOSE_FILE_REQ);
+	req.tan = tan;
+	req.handle = handle;
+
+	return send(sock, &req, sizeof(req), 0) < 0 ? -errno : 0;
+}
+
+/*
+ * The response with @fs_function and, if @has_tan, @tan: its length, 0 if
+ * it did not come yet, or a negative error. A late response to an earlier
+ * request has another TAN and does not count. A Volume Status Response has
+ * no TAN, and 4 bytes at least.
+ */
+static ssize_t isobusfs_cli_test_cr_recv(int sock, uint8_t fs_function,
+					 bool has_tan, uint8_t tan,
+					 uint8_t *buf, size_t size)
+{
+	ssize_t len;
+
+	for (;;) {
+		len = recv(sock, buf, size, 0);
+		if (len < 0)
+			return errno == EAGAIN ? 0 : -errno;
+		if (len >= (has_tan ? 3 : 4) && buf[0] == fs_function &&
+		    (!has_tan || buf[1] == tan))
+			return len;
+	}
+}
+
+/*
+ * Is the client on a virtual CAN interface, vcan or vxcan? These drivers
+ * report their name to ETHTOOL_GDRVINFO from Linux 5.17 on; on an older
+ * kernel the test is skipped unless forced.
+ */
+static bool isobusfs_cli_test_cr_virtual(struct isobusfs_priv *priv)
+{
+	struct ethtool_drvinfo info = { .cmd = ETHTOOL_GDRVINFO };
+	struct ifreq ifr = { 0 };
+
+	if (!if_indextoname(priv->sockname.can_ifindex, ifr.ifr_name))
+		return false;
+	ifr.ifr_data = (void *)&info;
+	if (ioctl(priv->sock_main, SIOCETHTOOL, &ifr) < 0)
+		return false;
+
+	return !strcmp(info.driver, "vcan") || !strcmp(info.driver, "vxcan");
+}
+
+static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
+{
+	static enum isobusfs_cli_test_cr_step step;
+	static struct timespec since, last_ccm;
+	static uint8_t cd[64];
+	static size_t cd_len;
+	static int sock_a = -1, sock_b = -1;
+	static uint8_t handle_a, handle_b, handle_shared, handle_third, tan;
+	static bool started, b_open, shared_open, third_open;
+	uint8_t buf[64];
+	struct isobusfs_read_file_response *rf = (void *)buf;
+	struct isobusfs_dh_get_cd_res *gcd = (void *)buf;
+	struct timespec now;
+	uint8_t cg, function, error_code, volume_status;
+	bool is_volume;
+	int sock;
+	uint8_t addr;
+	ssize_t len;
+	int ret = 0;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+
+	if (!started) {
+		addr = priv->sockname.can_addr.j1939.addr;
+		if (addr == J1939_NO_ADDR) {
+			pr_int("client removal test skipped: it needs a static client address (-a)\n");
+			test_skipped = true;
+			goto done;
+		}
+
+		if (!priv->selftest_force &&
+		    !isobusfs_cli_test_cr_virtual(priv)) {
+			pr_int("client removal test skipped: it sends without an address claim; to run it on this interface, use \"selftest --force\"\n");
+			test_skipped = true;
+			goto done;
+		}
+
+		if (addr > J1939_MAX_UNICAST_ADDR - 2 ||
+		    priv->peername.can_addr.j1939.addr == addr + 1 ||
+		    priv->peername.can_addr.j1939.addr == addr + 2) {
+			pr_err("client removal test failed: the two addresses after 0x%02x are not free unicast addresses",
+			       addr);
+			ret = -EINVAL;
+			goto done;
+		}
+
+		ret = isobusfs_cli_test_cr_sock(priv, addr + 1);
+		if (ret < 0)
+			goto sock_failed;
+		sock_a = ret;
+
+		ret = isobusfs_cli_test_cr_sock(priv, addr + 2);
+		if (ret < 0)
+			goto sock_failed;
+		sock_b = ret;
+
+		b_open = false;
+		shared_open = false;
+		third_open = false;
+		started = true;
+
+		/* B comes in only after the server answered A */
+		ret = isobusfs_cli_test_cr_ccm(sock_a);
+		if (!ret)
+			ret = isobusfs_cli_test_cr_get_cd(sock_a, ++tan);
+		if (ret)
+			goto send_failed;
+
+		step = TEST_CR_A_GET_CD;
+		since = now;
+		return 0;
+	}
+
+	if (step == TEST_CR_SILENCE) {
+		if (timespec_diff_ms(&now, &last_ccm) >= TEST_CR_CCM_MS) {
+			ret = isobusfs_cli_test_cr_ccm(sock_b);
+			if (ret)
+				goto send_failed;
+			last_ccm = now;
+		}
+
+		if (timespec_diff_ms(&now, &since) < TEST_CR_SILENCE_MS)
+			return 0;
+
+		ret = isobusfs_cli_test_cr_read(sock_b, ++tan, handle_b);
+		if (ret)
+			goto send_failed;
+
+		step = TEST_CR_B_READ_AFTER;
+		since = now;
+		return 0;
+	}
+
+	if (timespec_diff_ms(&now, &since) >= TEST_CR_RESP_MS) {
+		pr_err("client removal test failed: no response to the %s",
+		       test_cr_step_names[step]);
+		ret = -ETIMEDOUT;
+		goto fail;
+	}
+
+	is_volume = step == TEST_CR_A_VOLUME || step == TEST_CR_B_VOLUME;
+
+	switch (step) {
+	case TEST_CR_A_GET_CD:
+	case TEST_CR_A_GET_CD_AGAIN:
+		cg = ISOBUSFS_CG_DIRECTORY_HANDLING;
+		function = ISOBUSFS_DH_F_GET_CURRENT_DIR_RES;
+		break;
+	case TEST_CR_A_VOLUME:
+	case TEST_CR_B_VOLUME:
+		cg = ISOBUSFS_CG_CONNECTION_MANAGMENT;
+		function = ISOBUSFS_CM_VOLUME_STATUS_RES;
+		break;
+	case TEST_CR_A_CCD:
+		cg = ISOBUSFS_CG_DIRECTORY_HANDLING;
+		function = ISOBUSFS_DH_F_CHANGE_CURRENT_DIR_RES;
+		break;
+	case TEST_CR_A_OPEN:
+	case TEST_CR_A_OPEN_OWN:
+	case TEST_CR_B_OPEN:
+	case TEST_CR_B_OPEN_SHARED:
+	case TEST_CR_B_OPEN_THIRD:
+		cg = ISOBUSFS_CG_FILE_ACCESS;
+		function = ISOBUSFS_FA_F_OPEN_FILE_RES;
+		break;
+	case TEST_CR_B_READ:
+	case TEST_CR_B_READ_AGAIN:
+	case TEST_CR_B_READ_AFTER:
+	case TEST_CR_B_READ_SHARED:
+		cg = ISOBUSFS_CG_FILE_ACCESS;
+		function = ISOBUSFS_FA_F_READ_FILE_RES;
+		break;
+	default:
+		cg = ISOBUSFS_CG_FILE_ACCESS;
+		function = ISOBUSFS_FA_F_CLOSE_FILE_RES;
+		break;
+	}
+
+	switch (step) {
+	case TEST_CR_A_GET_CD:
+	case TEST_CR_A_CCD:
+	case TEST_CR_A_VOLUME:
+	case TEST_CR_A_OPEN:
+	case TEST_CR_A_OPEN_OWN:
+	case TEST_CR_A_GET_CD_AGAIN:
+		sock = sock_a;
+		break;
+	default:
+		sock = sock_b;
+		break;
+	}
+
+	len = isobusfs_cli_test_cr_recv(sock,
+					isobusfs_cg_function_to_buf(cg, function),
+					!is_volume, tan, buf, sizeof(buf));
+	if (len < 0) {
+		pr_err("client removal test failed: receive in the %s: %zd (%s)",
+		       test_cr_step_names[step], len, strerror(-len));
+		ret = len;
+		goto fail;
+	}
+	if (!len)
+		return 0;
+
+	/*
+	 * A Volume Status Response has the volume status in byte 2 and the
+	 * error code in byte 4, each of the others the error code in byte 3;
+	 * the receive above checked the length.
+	 */
+	volume_status = buf[1];
+	error_code = is_volume ? buf[3] : buf[2];
+	if (error_code) {
+		pr_err("client removal test failed: %s: error code %d",
+		       test_cr_step_names[step], error_code);
+		ret = -EINVAL;
+		goto fail;
+	}
+
+	switch (step) {
+	case TEST_CR_A_GET_CD:
+	case TEST_CR_A_GET_CD_AGAIN:
+		if (len < (ssize_t)sizeof(*gcd) ||
+		    len < (ssize_t)(sizeof(*gcd) + le16toh(gcd->name_len))) {
+			pr_err("client removal test failed: %s: short response",
+			       test_cr_step_names[step]);
+			ret = -EINVAL;
+			goto fail;
+		}
+		break;
+	case TEST_CR_A_OPEN:
+	case TEST_CR_A_OPEN_OWN:
+	case TEST_CR_B_OPEN:
+	case TEST_CR_B_OPEN_SHARED:
+	case TEST_CR_B_OPEN_THIRD:
+		if (len < (ssize_t)sizeof(struct isobusfs_fa_openf_res)) {
+			pr_err("client removal test failed: %s: short response",
+			       test_cr_step_names[step]);
+			ret = -EINVAL;
+			goto fail;
+		}
+		break;
+	case TEST_CR_B_READ:
+	case TEST_CR_B_READ_AGAIN:
+	case TEST_CR_B_READ_AFTER:
+	case TEST_CR_B_READ_SHARED:
+		if (len < (ssize_t)sizeof(*rf) ||
+		    le16toh(rf->count) != TEST_CR_READ_SIZE ||
+		    len < (ssize_t)(sizeof(*rf) + TEST_CR_READ_SIZE)) {
+			pr_err("client removal test failed: %s: %d bytes, expected %d",
+			       test_cr_step_names[step],
+			       len < (ssize_t)sizeof(*rf) ? 0 : le16toh(rf->count),
+			       TEST_CR_READ_SIZE);
+			ret = -EINVAL;
+			goto fail;
+		}
+		break;
+	default:
+		break;
+	}
+
+	switch (step) {
+	case TEST_CR_A_GET_CD:
+		cd_len = le16toh(gcd->name_len);
+		memcpy(cd, gcd->name, cd_len);
+		ret = isobusfs_cli_test_cr_ccd(sock_a, ++tan);
+		step = TEST_CR_A_CCD;
+		break;
+	case TEST_CR_A_CCD:
+		ret = isobusfs_cli_test_cr_volume(sock_a,
+					ISOBUSFS_VOL_MODE_USED_BY_CLIENT);
+		step = TEST_CR_A_VOLUME;
+		break;
+	case TEST_CR_A_VOLUME:
+		/*
+		 * This server reports a volume that a client marked as used
+		 * as "In use", also with nothing open on it.
+		 */
+		if (volume_status != ISOBUSFS_VOL_STATUS_IN_USE) {
+			pr_err("client removal test failed: %s is %u after A marked it as used, expected %u (In use)",
+			       TEST_CR_VOLUME, volume_status,
+			       ISOBUSFS_VOL_STATUS_IN_USE);
+			ret = -EINVAL;
+			goto fail;
+		}
+		ret = isobusfs_cli_test_cr_open(sock_a, ++tan, TEST_CR_A_PATH);
+		step = TEST_CR_A_OPEN;
+		break;
+	case TEST_CR_A_OPEN:
+		handle_a = ((struct isobusfs_fa_openf_res *)buf)->handle;
+		ret = isobusfs_cli_test_cr_open(sock_a, ++tan,
+						TEST_CR_A_OWN_PATH);
+		step = TEST_CR_A_OPEN_OWN;
+		break;
+	case TEST_CR_A_OPEN_OWN:
+		ret = isobusfs_cli_test_cr_ccm(sock_b);
+		/* the TAN of A's last open, for another request */
+		if (!ret)
+			ret = isobusfs_cli_test_cr_open(sock_b, tan,
+							TEST_CR_PATH);
+		step = TEST_CR_B_OPEN;
+		break;
+	case TEST_CR_B_OPEN:
+		handle_b = ((struct isobusfs_fa_openf_res *)buf)->handle;
+		b_open = true;
+		ret = isobusfs_cli_test_cr_open(sock_b, ++tan, TEST_CR_A_PATH);
+		step = TEST_CR_B_OPEN_SHARED;
+		break;
+	case TEST_CR_B_OPEN_SHARED:
+		handle_shared = ((struct isobusfs_fa_openf_res *)buf)->handle;
+		shared_open = true;
+		if (handle_shared != handle_a) {
+			pr_err("client removal test failed: B got handle %u for %s, expected handle %u of A",
+			       handle_shared, TEST_CR_A_PATH, handle_a);
+			ret = -EINVAL;
+			goto fail;
+		}
+		ret = isobusfs_cli_test_cr_read(sock_b, ++tan, handle_b);
+		step = TEST_CR_B_READ;
+		break;
+	case TEST_CR_B_READ:
+	case TEST_CR_B_READ_AGAIN:
+		/* the file holds word n at offset 4 * n */
+		if (isobusfs_cli_calculate_sum(rf->data, TEST_CR_READ_SIZE, 0) !=
+		    isobusfs_cli_calculate_sum(NULL, TEST_CR_READ_SIZE, 0)) {
+			pr_err("client removal test failed: the %s did not return the first word of %s",
+			       test_cr_step_names[step], TEST_CR_PATH);
+			ret = -EINVAL;
+			goto fail;
+		}
+		if (step == TEST_CR_B_READ) {
+			/* the same request with the same TAN */
+			ret = isobusfs_cli_test_cr_read(sock_b, tan, handle_b);
+			step = TEST_CR_B_READ_AGAIN;
+			break;
+		}
+		last_ccm = now;
+		step = TEST_CR_SILENCE;
+		break;
+	case TEST_CR_B_READ_AFTER:
+		if (isobusfs_cli_calculate_sum(rf->data, TEST_CR_READ_SIZE,
+					       TEST_CR_READ_SIZE) !=
+		    isobusfs_cli_calculate_sum(NULL, TEST_CR_READ_SIZE,
+					       TEST_CR_READ_SIZE)) {
+			pr_err("client removal test failed: the read of B after A left did not return the second word of %s",
+			       TEST_CR_PATH);
+			ret = -EINVAL;
+			goto fail;
+		}
+		ret = isobusfs_cli_test_cr_read(sock_b, ++tan, handle_shared);
+		step = TEST_CR_B_READ_SHARED;
+		break;
+	case TEST_CR_B_READ_SHARED:
+		/* the file holds "hello" */
+		if (memcmp(rf->data, "hell", TEST_CR_READ_SIZE)) {
+			pr_err("client removal test failed: the read of A's file by B after A left did not return the start of %s",
+			       TEST_CR_A_PATH);
+			ret = -EINVAL;
+			goto fail;
+		}
+		ret = isobusfs_cli_test_cr_close(sock_b, ++tan, handle_shared);
+		step = TEST_CR_B_CLOSE_SHARED;
+		break;
+	case TEST_CR_B_CLOSE_SHARED:
+		shared_open = false;
+		ret = isobusfs_cli_test_cr_open(sock_b, ++tan,
+						TEST_CR_THIRD_PATH);
+		step = TEST_CR_B_OPEN_THIRD;
+		break;
+	case TEST_CR_B_OPEN_THIRD:
+		handle_third = ((struct isobusfs_fa_openf_res *)buf)->handle;
+		third_open = true;
+		/* the server takes the first free handle */
+		if (handle_third != handle_a) {
+			pr_err("client removal test failed: B got handle %u, expected handle %u of A, which the server should have dropped A from",
+			       handle_third, handle_a);
+			ret = -EINVAL;
+			goto fail;
+		}
+		ret = isobusfs_cli_test_cr_close(sock_b, ++tan, handle_third);
+		step = TEST_CR_B_CLOSE_THIRD;
+		break;
+	case TEST_CR_B_CLOSE_THIRD:
+		third_open = false;
+		ret = isobusfs_cli_test_cr_close(sock_b, ++tan, handle_b);
+		step = TEST_CR_B_CLOSE;
+		break;
+	case TEST_CR_B_CLOSE:
+		b_open = false;
+		ret = isobusfs_cli_test_cr_volume(sock_b,
+						  ISOBUSFS_VOL_MODE_NOT_USED);
+		step = TEST_CR_B_VOLUME;
+		break;
+	case TEST_CR_B_VOLUME:
+		if (volume_status != ISOBUSFS_VOL_STATUS_PRESENT) {
+			pr_err("client removal test failed: %s is %u after A left and B closed its files, expected %u (Present)",
+			       TEST_CR_VOLUME, volume_status,
+			       ISOBUSFS_VOL_STATUS_PRESENT);
+			ret = -EINVAL;
+			goto fail;
+		}
+		/* A comes back, into the slot it had */
+		ret = isobusfs_cli_test_cr_ccm(sock_a);
+		if (!ret)
+			ret = isobusfs_cli_test_cr_get_cd(sock_a, ++tan);
+		step = TEST_CR_A_GET_CD_AGAIN;
+		break;
+	case TEST_CR_A_GET_CD_AGAIN:
+		if (le16toh(gcd->name_len) != cd_len ||
+		    memcmp(gcd->name, cd, cd_len)) {
+			pr_err("client removal test failed: A came back in \"%.*s\", expected \"%.*s\"",
+			       le16toh(gcd->name_len), gcd->name,
+			       (int)cd_len, cd);
+			ret = -EINVAL;
+			goto fail;
+		}
+		goto done;
+	case TEST_CR_SILENCE:
+		break;
+	}
+
+	if (ret)
+		goto send_failed;
+
+	since = now;
+	return 0;
+
+sock_failed:
+	pr_err("client removal test failed: socket: %d (%s)", ret,
+	       strerror(-ret));
+	goto done;
+send_failed:
+	pr_err("client removal test failed: send: %d (%s)", ret,
+	       strerror(-ret));
+fail:
+	/*
+	 * Give B's handles back without waiting for the responses; the
+	 * result is already the failure. A's handles and its use of \\vol1 go
+	 * when the server drops A, ISOBUSFS_CLIENT_TIMEOUT after A's last
+	 * message: this server ends a client's use of a volume on no
+	 * request, so a run started before that finds \\vol1 "In use".
+	 */
+	if (third_open)
+		isobusfs_cli_test_cr_close(sock_b, ++tan, handle_third);
+	if (shared_open)
+		isobusfs_cli_test_cr_close(sock_b, ++tan, handle_shared);
+	if (b_open)
+		isobusfs_cli_test_cr_close(sock_b, ++tan, handle_b);
+done:
+	if (sock_a >= 0)
+		close(sock_a);
+	if (sock_b >= 0)
+		close(sock_b);
+	sock_a = -1;
+	sock_b = -1;
+	started = false;
+	*complete = true;
+	return ret;
+}
+
 struct isobusfs_cli_test_case test_cases[] = {
 	{ isobusfs_cli_test_connect, "Server connection" },
 	{ isobusfs_cli_test_property_req, "Server property request" },
@@ -2102,9 +2804,10 @@ struct isobusfs_cli_test_case test_cases[] = {
 	{ isobusfs_cli_test_rd_req, "Read directory request" },
 	{ isobusfs_cli_test_two_vol, "One file through two volumes" },
 	{ isobusfs_cli_test_tan, "Repeated TAN" },
+	{ isobusfs_cli_test_cr, "Client removal" },
 };
 
-void isobusfs_cli_start_self_tests(struct isobusfs_priv *priv)
+void isobusfs_cli_start_self_tests(struct isobusfs_priv *priv, bool force)
 {
 	if (priv->run_selftest) {
 		pr_int("selftest is already running\n");
@@ -2122,6 +2825,7 @@ void isobusfs_cli_start_self_tests(struct isobusfs_priv *priv)
 	current_rf_pattern_test = 0;
 	current_dir_entry_test = 0;
 	test_rd_kept = ISOBUSFS_FILE_HANDLE_ERROR;
+	priv->selftest_force = force;
 	priv->run_selftest = true;
 }
 
@@ -2144,7 +2848,10 @@ void isobusfs_cli_run_self_tests(struct isobusfs_priv *priv)
 
 			if (test_complete) {
 				test_running = false;
-				pr_int("Test %zu: %s.\n", current_test + 1, ret ? "FAILED" : "PASSED");
+				pr_int("Test %zu: %s.\n", current_test + 1,
+				       test_skipped ? "SKIPPED" :
+				       ret ? "FAILED" : "PASSED");
+				test_skipped = false;
 				current_test++;
 				priv->state = ISOBUSFS_CLI_STATE_SELFTEST;
 			}
