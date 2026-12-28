@@ -1130,7 +1130,7 @@ static int isobusfs_srv_fa_rf_req(struct isobusfs_srv_priv *priv,
 	handle = isobusfs_srv_get_client_handle(priv, client, req->handle);
 	if (!handle) {
 		pr_warn("failed to find file with handle: %x", req->handle);
-		error_code = ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND;
+		error_code = ISOBUSFS_ERR_INVALID_HANDLE;
 		goto send_response;
 	}
 
@@ -1413,7 +1413,7 @@ static int isobusfs_srv_fa_cf_req(struct isobusfs_srv_priv *priv,
 		pr_warn("failed to release handle: %x", req->handle);
 		switch (ret) {
 		case -ENOENT:
-			error_code = ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND;
+			error_code = ISOBUSFS_ERR_INVALID_HANDLE;
 			break;
 		default:
 			error_code = ISOBUSFS_ERR_OTHER;

@@ -2792,6 +2792,149 @@ done:
 	return ret;
 }
 
+enum isobusfs_cli_test_ch_step {
+	TEST_CH_CLOSE,
+	TEST_CH_READ,
+	TEST_CH_SEEK,
+	TEST_CH_CLOSE_AGAIN,
+};
+
+#define TEST_CH_PATH	"\\\\vol1\\dir1\\dir2\\file1k"
+
+/*
+ * A handle the server no longer knows, because it was closed, is
+ * answered with "Invalid Handle" (ISO/DIS 11783-13:2021 B.9, C.3.4.3,
+ * C.3.5.3, C.3.7.2).
+ */
+static int isobusfs_cli_test_ch_check(struct isobusfs_priv *priv,
+				      const char *request)
+{
+	if (priv->error_code == ISOBUSFS_ERR_INVALID_HANDLE)
+		return 0;
+
+	pr_err("closed handle test failed: %s: error code %d, expected %d",
+	       request, priv->error_code, ISOBUSFS_ERR_INVALID_HANDLE);
+	return -EINVAL;
+}
+
+static int isobusfs_cli_test_ch(struct isobusfs_priv *priv, bool *complete)
+{
+	static enum isobusfs_cli_test_ch_step step;
+	static uint8_t handle;
+	struct timespec current_time;
+	int ret;
+
+	clock_gettime(CLOCK_MONOTONIC, &current_time);
+
+	switch (priv->state) {
+	case ISOBUSFS_CLI_STATE_SELFTEST:
+		test_start_time = current_time;
+		step = TEST_CH_CLOSE;
+		ret = isobusfs_cli_fa_of_req(priv, TEST_CH_PATH,
+					     strlen(TEST_CH_PATH), 0);
+		if (ret)
+			goto test_fail;
+		break;
+	case ISOBUSFS_CLI_STATE_WAIT_OF_RESP:
+	case ISOBUSFS_CLI_STATE_WAIT_CF_RESP:
+	case ISOBUSFS_CLI_STATE_WAIT_RF_RESP:
+	case ISOBUSFS_CLI_STATE_WAIT_SF_RESP:
+		if (current_time.tv_sec - test_start_time.tv_sec >= 5) {
+			ret = -ETIMEDOUT;
+			goto test_fail;
+		}
+		break;
+	case ISOBUSFS_CLI_STATE_OF_DONE:
+		handle = priv->handle;
+		test_start_time = current_time;
+		ret = isobusfs_cli_fa_cf_req(priv, handle);
+		if (ret)
+			goto test_fail;
+		break;
+	case ISOBUSFS_CLI_STATE_CF_DONE:
+		if (step != TEST_CH_CLOSE) {
+			pr_err("closed handle test failed: Close File on a closed handle succeeded");
+			ret = -EINVAL;
+			goto test_fail;
+		}
+
+		step = TEST_CH_READ;
+		test_start_time = current_time;
+		ret = isobusfs_cli_fa_rf_req(priv, handle, 4);
+		if (ret)
+			goto test_fail;
+		break;
+	case ISOBUSFS_CLI_STATE_RF_FAIL:
+		if (step != TEST_CH_READ) {
+			ret = -EINVAL;
+			goto test_fail;
+		}
+
+		ret = isobusfs_cli_test_ch_check(priv, "Read File");
+		if (ret)
+			goto test_fail;
+
+		step = TEST_CH_SEEK;
+		test_start_time = current_time;
+		ret = isobusfs_cli_fa_sf_req(priv, handle, ISOBUSFS_FA_SEEK_SET,
+					     0);
+		if (ret)
+			goto test_fail;
+		break;
+	case ISOBUSFS_CLI_STATE_SF_FAIL:
+		if (step != TEST_CH_SEEK) {
+			ret = -EINVAL;
+			goto test_fail;
+		}
+
+		ret = isobusfs_cli_test_ch_check(priv, "Seek File");
+		if (ret)
+			goto test_fail;
+
+		step = TEST_CH_CLOSE_AGAIN;
+		test_start_time = current_time;
+		ret = isobusfs_cli_fa_cf_req(priv, handle);
+		if (ret)
+			goto test_fail;
+		break;
+	case ISOBUSFS_CLI_STATE_CF_FAIL:
+		if (step == TEST_CH_CLOSE) {
+			pr_err("closed handle test failed: cannot close %s",
+			       TEST_CH_PATH);
+			ret = -EINVAL;
+			goto test_fail;
+		}
+
+		ret = isobusfs_cli_test_ch_check(priv, "Close File");
+		*complete = true;
+		return ret;
+	case ISOBUSFS_CLI_STATE_OF_FAIL:
+		pr_err("closed handle test failed: cannot open %s",
+		       TEST_CH_PATH);
+		ret = -EINVAL;
+		goto test_fail;
+	case ISOBUSFS_CLI_STATE_RF_DONE:
+		free(priv->read_data);
+		priv->read_data = NULL;
+		/* fall through */
+	case ISOBUSFS_CLI_STATE_SF_DONE:
+		pr_err("closed handle test failed: request on a closed handle succeeded");
+		ret = -EINVAL;
+		goto test_fail;
+	default:
+		pr_err("%s:%i: unknown state: %d", __func__, __LINE__,
+		       priv->state);
+		ret = -EINVAL;
+		goto test_fail;
+	}
+
+	return 0;
+
+test_fail:
+	*complete = true;
+	return ret;
+}
+
 struct isobusfs_cli_test_case test_cases[] = {
 	{ isobusfs_cli_test_connect, "Server connection" },
 	{ isobusfs_cli_test_property_req, "Server property request" },
@@ -2805,6 +2948,7 @@ struct isobusfs_cli_test_case test_cases[] = {
 	{ isobusfs_cli_test_two_vol, "One file through two volumes" },
 	{ isobusfs_cli_test_tan, "Repeated TAN" },
 	{ isobusfs_cli_test_cr, "Client removal" },
+	{ isobusfs_cli_test_ch, "Closed handle" },
 };
 
 void isobusfs_cli_start_self_tests(struct isobusfs_priv *priv, bool force)
