@@ -1819,6 +1819,8 @@ static struct isobusfs_cli_test_dir_entry test_dir_entries[] = {
 	/* '?' is exactly one character, and the match is case-sensitive */
 	{ "\\\\vol1\\dir1\\dir2\\file0?", NULL },
 	{ "\\\\vol1\\dir1\\dir2\\FILE*", NULL },
+	/* the FIFO of the test volume is not a file, so it is not listed */
+	{ "\\\\vol1\\vol2\\fifo*", NULL },
 	/* "." and ".." are not patterns, they are part of the path (A.2.3.1) */
 	{ "\\\\vol1\\dir1\\dir2\\dir3\\..", "dir3", ISOBUSFS_ATTR_DIRECTORY,
 	  ISOBUSFS_ATTR_DIRECTORY },

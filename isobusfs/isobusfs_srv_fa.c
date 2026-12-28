@@ -980,6 +980,13 @@ static bool isobusfs_srv_dir_entry_visible(struct isobusfs_srv_handles *handle,
 	if (fstatat(handle->fd, entry->d_name, file_stat, 0) < 0)
 		return false;
 
+	/*
+	 * A listing has entries for files and folders (C.3.3.2); a FIFO,
+	 * socket or device node is neither, and Open File refuses it.
+	 */
+	if (!S_ISREG(file_stat->st_mode) && !S_ISDIR(file_stat->st_mode))
+		return false;
+
 	*entry_name_len = strlen(entry->d_name);
 	if (*entry_name_len > ISOBUSFS_MAX_DIR_ENTRY_NAME_LENGTH)
 		return false;
