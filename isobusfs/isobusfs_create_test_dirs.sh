@@ -28,8 +28,9 @@ mkdir -p dir1/dir2/dir3/dir5
 # the manufacturer-specific directory of the client, the target of "~"
 mkdir -p "$(printf 'MCMC%04u' "$((10#${1:-0}))")"/msd_dir1/msd_dir2/~/~tilde_dir
 mkdir -p dir1/~/~
-# A plain directory "~" in the root, addressed by "\~\".
-mkdir '~'
+# A plain directory "~" in the root, addressed by "\~\". Its msd_dir1 is
+# the wrong target of "\\vol1\\~\msd_dir1".
+mkdir -p '~'/msd_dir1
 
 echo "hello" > dir1/dir2/file0
 # vol2 lies inside vol1: its file0 is also \\vol1\vol2\file0

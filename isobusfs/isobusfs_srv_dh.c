@@ -542,6 +542,17 @@ static int isobusfs_handle_relative_path(const char *rel_path,
 	if (*abs_path_pos >= abs_path_size - 1)
 		return -ENOMEM;
 
+	/*
+	 * Drop an empty segment: two backslashes in a row inside the path.
+	 * The path syntax has none, and the dot handling also skips repeated
+	 * backslashes. If kept, a ".." behind it would be a step for Linux
+	 * only, and "\\vol1\\..\x" would leave the volume.
+	 */
+	if (rel_path[*rel_path_pos] == '\\') {
+		*rel_path_pos += 1;
+		return 0;
+	}
+
 	/* Check for '.' or '..' followed by a backslash or at the end of the
 	 * string
 	 */
@@ -637,6 +648,11 @@ static int isobusfs_handle_path_prefix(const char *mfs_dir,
 						    abs_path_pos);
 		if (ret)
 			return ret;
+
+		/* drop empty segments here too, so that a "~\" behind them counts */
+		while (*rel_path_pos < rel_path_size &&
+		       rel_path[*rel_path_pos] == '\\')
+			*rel_path_pos += 1;
 
 		return isobusfs_handle_mfs_dir(mfs_dir, rel_path, rel_path_size,
 					       rel_path_pos, abs_path,
