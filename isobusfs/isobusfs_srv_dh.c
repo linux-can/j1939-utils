@@ -718,9 +718,8 @@ int isobusfs_convert_relative_to_absolute(struct isobusfs_srv_priv *priv,
 	if (current_dir_len == 0)
 		return -EINVAL;
 
-	/* 5.5: the manufacturer code, bits 21 to 31 of the client's NAME */
 	snprintf(mfs_dir, sizeof(mfs_dir), "MCMC%04u",
-		 (unsigned int)((client->name >> 21) & 0x7ff));
+		 isobusfs_srv_client_mfr_code(client));
 
 	ret = isobusfs_handle_path_prefix(mfs_dir, current_dir,
 					  current_dir_len,
@@ -796,7 +795,12 @@ static int isobusfs_srv_dh_ccd_res(struct isobusfs_srv_priv *priv,
 		goto process_error;
 
 	pr_debug("converted relative to absolute ISOBUS FS internal path: %s", abs_path);
-	ret = isobusfs_check_current_dir_access(priv, abs_path, abs_path_len);
+	/* 5.5 and B.9, as for Open File: tell nothing about the directory */
+	if (isobusfs_srv_fa_mfs_denied(priv, client, abs_path))
+		ret = -EACCES;
+	else
+		ret = isobusfs_check_current_dir_access(priv, abs_path,
+							abs_path_len);
 process_error:
 	if (ret < 0) {
 		/* linux_error_to_isobusfs_error() can't distinguish between
