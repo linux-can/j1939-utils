@@ -646,6 +646,10 @@ static struct isobusfs_cli_test_of_path test_of_patterns[] = {
 	  ISOBUSFS_ERR_ACCESS_DENIED, .may_fail = true },
 	{ "\\\\vol1\\dir1\\\\..\\MCMC9999\\file0", 0, false,
 	  ISOBUSFS_ERR_ACCESS_DENIED, .may_fail = true },
+	/* a volume that does not exist */
+	{ "\\\\novol\\file0", 0, false, ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND },
+	/* the volume list is a directory, not a file */
+	{ "\\\\", 0, false, ISOBUSFS_ERR_INVALID_ACCESS },
 	/* not "MCMC" and four digits at the root: plain directories */
 	{ "\\\\vol1\\MCMC99999\\file0", 0, true },
 	{ "\\\\vol1\\MCMC999\\file0", 0, true },
@@ -3040,6 +3044,109 @@ test_fail:
 	return ret;
 }
 
+#define TEST_HL_PATH	"\\\\vol1\\dir1\\dir2\\"
+/* B.10: a handle is one byte and 255 is no handle */
+#define TEST_HL_MAX	255
+
+/*
+ * Every Open Directory gets its own handle, so opening one directory
+ * until the server refuses fills its handle table. The refusal is "Too
+ * many files open" (ISO/DIS 11783-13:2021 B.9), not before the number of
+ * open files the server announced (B.6), as no other handle is open
+ * then, and at the latest when all TEST_HL_MAX handles are in use. Then
+ * all handles are closed again. On a failure they stay open: this is the
+ * last test.
+ */
+static int isobusfs_cli_test_hl(struct isobusfs_priv *priv, bool *complete)
+{
+	static uint8_t handles[TEST_HL_MAX];
+	static unsigned int opened, closed;
+	struct timespec current_time;
+	int ret;
+
+	clock_gettime(CLOCK_MONOTONIC, &current_time);
+
+	switch (priv->state) {
+	case ISOBUSFS_CLI_STATE_SELFTEST:
+		opened = 0;
+		closed = 0;
+		/* fall through */
+	case ISOBUSFS_CLI_STATE_OF_DONE:
+		if (priv->state == ISOBUSFS_CLI_STATE_OF_DONE) {
+			if (opened == TEST_HL_MAX) {
+				pr_err("handle limit test failed: more than %u handles",
+				       TEST_HL_MAX);
+				ret = -EINVAL;
+				goto test_fail;
+			}
+			handles[opened++] = priv->handle;
+		}
+
+		test_start_time = current_time;
+		ret = isobusfs_cli_fa_of_req(priv, TEST_HL_PATH,
+					     strlen(TEST_HL_PATH),
+					     ISOBUSFS_FA_OPEN_DIR);
+		if (ret)
+			goto test_fail;
+		break;
+	case ISOBUSFS_CLI_STATE_OF_FAIL:
+		if (priv->error_code != ISOBUSFS_ERR_TOO_MANY_FILES_OPEN) {
+			pr_err("handle limit test failed: open %u: error code %d, expected %d",
+			       opened + 1, priv->error_code,
+			       ISOBUSFS_ERR_TOO_MANY_FILES_OPEN);
+			ret = -EINVAL;
+			goto test_fail;
+		}
+
+		if (opened < priv->fs_max_open_files) {
+			pr_err("handle limit test failed: refused after %u handles, %u announced",
+			       opened, priv->fs_max_open_files);
+			ret = -EINVAL;
+			goto test_fail;
+		}
+
+		pr_info("handle limit test: %u handles", opened);
+		/* fall through */
+	case ISOBUSFS_CLI_STATE_CF_DONE:
+		if (priv->state == ISOBUSFS_CLI_STATE_CF_DONE)
+			closed++;
+
+		if (closed == opened) {
+			*complete = true;
+			break;
+		}
+
+		test_start_time = current_time;
+		ret = isobusfs_cli_fa_cf_req(priv, handles[closed]);
+		if (ret)
+			goto test_fail;
+		break;
+	case ISOBUSFS_CLI_STATE_WAIT_OF_RESP:
+	case ISOBUSFS_CLI_STATE_WAIT_CF_RESP:
+		if (current_time.tv_sec - test_start_time.tv_sec >= 5) {
+			ret = -ETIMEDOUT;
+			goto test_fail;
+		}
+		break;
+	case ISOBUSFS_CLI_STATE_CF_FAIL:
+		pr_err("handle limit test failed: cannot close handle %u, error code %d",
+		       handles[closed], priv->error_code);
+		ret = -EINVAL;
+		goto test_fail;
+	default:
+		pr_err("%s:%i: unknown state: %d", __func__, __LINE__,
+		       priv->state);
+		ret = -EINVAL;
+		goto test_fail;
+	}
+
+	return 0;
+
+test_fail:
+	*complete = true;
+	return ret;
+}
+
 struct isobusfs_cli_test_case test_cases[] = {
 	{ isobusfs_cli_test_connect, "Server connection" },
 	{ isobusfs_cli_test_property_req, "Server property request" },
@@ -3054,6 +3161,7 @@ struct isobusfs_cli_test_case test_cases[] = {
 	{ isobusfs_cli_test_tan, "Repeated TAN" },
 	{ isobusfs_cli_test_cr, "Client removal" },
 	{ isobusfs_cli_test_ch, "Closed handle" },
+	{ isobusfs_cli_test_hl, "Handle limit" },
 };
 
 void isobusfs_cli_start_self_tests(struct isobusfs_priv *priv, bool force)

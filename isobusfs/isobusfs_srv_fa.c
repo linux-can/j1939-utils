@@ -44,7 +44,7 @@ static int isobusfs_srv_add_file(struct isobusfs_srv_priv *priv,
 
 	if (priv->handles_count >= (int)ARRAY_SIZE(priv->handles)) {
 		pr_err("too many handles");
-		return -ENOSPC;
+		return -EMFILE;
 	}
 
 	for (j = 0; j < ARRAY_SIZE(priv->handles); j++) {
@@ -81,8 +81,12 @@ static int isobusfs_srv_add_client_to_file(struct isobusfs_srv_handles *file,
 		}
 	}
 
+	/*
+	 * Not reached: a handle has a slot for each of the
+	 * ISOBUSFS_SRV_MAX_CLIENTS clients. Answer it as a full table.
+	 */
 	pr_err("%s: can't add client to file", __func__);
-	return -ENOENT;
+	return -EMFILE;
 }
 
 /* @file is the handle to reuse, or NULL for a new one */
@@ -460,7 +464,7 @@ static int isobusfs_srv_fa_open_directory(struct isobusfs_srv_priv *priv,
 
 	ret = isobusfs_path_to_linux_path(priv, path, path_len, linux_path, sizeof(linux_path));
 	if (ret < 0)
-		return ret;
+		return ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND;
 
 	dir = opendir(linux_path);
 	if (!dir) {
@@ -528,8 +532,10 @@ static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 
 	ret = isobusfs_path_to_linux_path(priv, path, path_len,
 					  linux_path, sizeof(linux_path));
+	/* -EINVAL is the volume list "\\", which is a directory */
 	if (ret < 0)
-		return ret;
+		return ret == -EINVAL ? ISOBUSFS_ERR_INVALID_ACCESS :
+					ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND;
 
 	pr_debug("convert ISOBUS FS path to linux path: %.*s -> %s",
 		 (int)path_len, path, linux_path);
@@ -726,15 +732,21 @@ static int isobusfs_srv_fa_open_file_req(struct isobusfs_srv_priv *priv,
 	volume = isobusfs_srv_find_volume(priv, abs_path, strlen(abs_path));
 
 	if (access_type == ISOBUSFS_FA_OPEN_DIR) {
-		error_code = isobusfs_srv_fa_open_directory(priv, client, abs_path,
-							    abs_path_len, pattern,
-							    &handle);
+		ret = isobusfs_srv_fa_open_directory(priv, client, abs_path,
+						     abs_path_len, pattern,
+						     &handle);
+		if (ret < 0)
+			ret = linux_error_to_isobusfs_error(ret);
+		error_code = ret;
 		if (error_code)
 			free(pattern);
 	} else {
-		error_code = isobusfs_srv_fa_open_file(priv, client, abs_path,
-						       abs_path_len, volume,
-						       req->flags, &handle);
+		ret = isobusfs_srv_fa_open_file(priv, client, abs_path,
+						abs_path_len, volume,
+						req->flags, &handle);
+		if (ret < 0)
+			ret = linux_error_to_isobusfs_error(ret);
+		error_code = ret;
 	}
 
 	if (!error_code) {
