@@ -1079,6 +1079,8 @@ struct isobusfs_cli_test_sf_path {
 	uint8_t error_code;
 	/* if not 0, file pointer set with SEEK_SET before the seek under test */
 	uint32_t start;
+	/* if not 0, bytes read from 0 before the seek under test, not with start */
+	uint32_t pre_read;
 };
 
 static struct isobusfs_cli_test_sf_path test_sf_patterns[] = {
@@ -1100,11 +1102,59 @@ static struct isobusfs_cli_test_sf_path test_sf_patterns[] = {
 	  .position_mode = ISOBUSFS_FA_SEEK_CUR, .offset = -11,
 	  .position = 10, .read_size = 4, .expect_pass = false,
 	  .error_code = ISOBUSFS_ERR_INVALID_REQUESTED_LENGHT },
+	/* past the end of the file, with the file pointer not at the end */
+	{ "\\\\vol1\\dir1\\dir2\\file1k", 0, ISOBUSFS_FA_SEEK_SET, 1025, 0, 4, false,
+	  ISOBUSFS_ERR_INVALID_REQUESTED_LENGHT },
+	{ .path_name = "\\\\vol1\\dir1\\dir2\\file1k", .start = 10,
+	  .position_mode = ISOBUSFS_FA_SEEK_CUR, .offset = 1015,
+	  .position = 10, .read_size = 4, .expect_pass = false,
+	  .error_code = ISOBUSFS_ERR_INVALID_REQUESTED_LENGHT },
+	/* the end of the file is a valid position, nothing is left to read */
+	{ "\\\\vol1\\dir1\\dir2\\file1k", 0, ISOBUSFS_FA_SEEK_SET, 1024, 1024, 0, true },
+	/* past the end of the file, with the file pointer at the end */
+	{ .path_name = "\\\\vol1\\dir1\\dir2\\file1k", .start = 1024,
+	  .position_mode = ISOBUSFS_FA_SEEK_CUR, .offset = 1,
+	  .position = 1024, .expect_pass = false,
+	  .error_code = ISOBUSFS_ERR_END_OF_FILE },
+	{ .path_name = "\\\\vol1\\dir1\\dir2\\file1k", .start = 1024,
+	  .position_mode = ISOBUSFS_FA_SEEK_SET, .offset = 1025,
+	  .position = 1024, .expect_pass = false,
+	  .error_code = ISOBUSFS_ERR_END_OF_FILE },
+	{ .path_name = "\\\\vol1\\dir1\\dir2\\file1k", .start = 1024,
+	  .position_mode = ISOBUSFS_FA_SEEK_END, .offset = 1,
+	  .position = 1024, .expect_pass = false,
+	  .error_code = ISOBUSFS_ERR_END_OF_FILE },
+	/* the largest offset, with the file pointer at the end */
+	{ .path_name = "\\\\vol1\\dir1\\dir2\\file1k", .start = 1024,
+	  .position_mode = ISOBUSFS_FA_SEEK_CUR, .offset = INT32_MAX,
+	  .position = 1024, .expect_pass = false,
+	  .error_code = ISOBUSFS_ERR_END_OF_FILE },
+	/* the seek to the end moved the file pointer there */
+	{ .path_name = "\\\\vol1\\dir1\\dir2\\file1k", .start = 1024,
+	  .position_mode = ISOBUSFS_FA_SEEK_CUR, .offset = -4,
+	  .position = 1020, .read_size = 4, .expect_pass = true },
+	/* after Read File moved the file pointer */
+	{ .path_name = "\\\\vol1\\dir1\\dir2\\file1k", .pre_read = 1024,
+	  .position_mode = ISOBUSFS_FA_SEEK_CUR, .offset = 1,
+	  .position = 1024, .expect_pass = false,
+	  .error_code = ISOBUSFS_ERR_END_OF_FILE },
+	{ .path_name = "\\\\vol1\\dir1\\dir2\\file1k", .pre_read = 10,
+	  .position_mode = ISOBUSFS_FA_SEEK_CUR, .offset = 4,
+	  .position = 14, .read_size = 4, .expect_pass = true },
+	/* before the start of the file, also with the file pointer at the end */
+	{ .path_name = "\\\\vol1\\dir1\\dir2\\file1k", .start = 1024,
+	  .position_mode = ISOBUSFS_FA_SEEK_SET, .offset = -1,
+	  .position = 1024, .expect_pass = false,
+	  .error_code = ISOBUSFS_ERR_INVALID_REQUESTED_LENGHT },
 };
 
 size_t current_sf_pattern_test;
 /* the seek to tp->start is sent, its response not yet handled */
 static bool sf_start_pending;
+/* the read of tp->pre_read bytes is sent, its response not yet handled */
+static bool sf_pre_read_pending;
+/* the seek by 0 after a failed seek is sent, its response not yet handled */
+static bool sf_probe_pending;
 
 static int isobusfs_cli_test_sf_req(struct isobusfs_priv *priv, bool *complete)
 {
@@ -1121,6 +1171,8 @@ static int isobusfs_cli_test_sf_req(struct isobusfs_priv *priv, bool *complete)
 	case ISOBUSFS_CLI_STATE_SELFTEST:
 		test_start_time = current_time;
 		sf_start_pending = false;
+		sf_pre_read_pending = false;
+		sf_probe_pending = false;
 		pr_info("Start pattern test: %s", tp->path_name);
 		ret = isobusfs_cli_fa_of_req(priv, tp->path_name,
 					     strlen(tp->path_name), tp->flags);
@@ -1153,6 +1205,10 @@ static int isobusfs_cli_test_sf_req(struct isobusfs_priv *priv, bool *complete)
 			ret = isobusfs_cli_fa_sf_req(priv, priv->handle,
 						     ISOBUSFS_FA_SEEK_SET,
 						     tp->start);
+		} else if (tp->pre_read) {
+			sf_pre_read_pending = true;
+			ret = isobusfs_cli_fa_rf_req(priv, priv->handle,
+						     tp->pre_read);
 		} else {
 			ret = isobusfs_cli_fa_sf_req(priv, priv->handle,
 						     tp->position_mode,
@@ -1162,7 +1218,7 @@ static int isobusfs_cli_test_sf_req(struct isobusfs_priv *priv, bool *complete)
 			goto close_fail;
 		break;
 	case ISOBUSFS_CLI_STATE_SF_FAIL:
-		if (tp->expect_pass || sf_start_pending) {
+		if (tp->expect_pass || sf_start_pending || sf_probe_pending) {
 			pr_err("pattern test failed: %s: error code %d",
 			       tp->path_name, priv->error_code);
 			ret = -EINVAL;
@@ -1176,15 +1232,43 @@ static int isobusfs_cli_test_sf_req(struct isobusfs_priv *priv, bool *complete)
 			goto close_fail;
 		}
 
+		if (priv->error_code == ISOBUSFS_ERR_END_OF_FILE &&
+		    priv->read_offset != tp->position) {
+			pr_err("pattern test failed: %s: position %u in the failed seek, expected %u",
+			       tp->path_name, priv->read_offset, tp->position);
+			ret = -EINVAL;
+			goto close_fail;
+		}
+
 		/*
 		 * The file pointer must not move on a failed seek
-		 * (ISO/DIS 11783-13:2021 C.3.4.1), the read checks it.
+		 * (ISO/DIS 11783-13:2021 C.3.4.1): a seek by 0 reports
+		 * it, the read after it checks the data there.
 		 */
-		ret = isobusfs_cli_fa_rf_req(priv, priv->handle, tp->read_size);
+		sf_probe_pending = true;
+		ret = isobusfs_cli_fa_sf_req(priv, priv->handle,
+					     ISOBUSFS_FA_SEEK_CUR, 0);
 		if (ret)
 			goto close_fail;
 		break;
 	case ISOBUSFS_CLI_STATE_SF_DONE:
+		if (sf_probe_pending) {
+			sf_probe_pending = false;
+			if (priv->read_offset != tp->position) {
+				pr_err("pattern test failed: %s: position %u after the failed seek, expected %u",
+				       tp->path_name, priv->read_offset,
+				       tp->position);
+				ret = -EINVAL;
+				goto close_fail;
+			}
+
+			ret = isobusfs_cli_fa_rf_req(priv, priv->handle,
+						     tp->read_size);
+			if (ret)
+				goto close_fail;
+			break;
+		}
+
 		if (sf_start_pending) {
 			sf_start_pending = false;
 			if (priv->read_offset != tp->start) {
@@ -1227,6 +1311,27 @@ static int isobusfs_cli_test_sf_req(struct isobusfs_priv *priv, bool *complete)
 		ret = -EINVAL;
 		goto close_fail;
 	case ISOBUSFS_CLI_STATE_RF_DONE:
+		if (sf_pre_read_pending) {
+			sf_pre_read_pending = false;
+			data_ok = priv->read_data_len == tp->pre_read;
+			free(priv->read_data);
+			priv->read_data = NULL;
+			if (!data_ok) {
+				pr_err("pattern test failed: %s: read %zu bytes, expected %u",
+				       tp->path_name, priv->read_data_len,
+				       tp->pre_read);
+				ret = -EINVAL;
+				goto close_fail;
+			}
+
+			ret = isobusfs_cli_fa_sf_req(priv, priv->handle,
+						     tp->position_mode,
+						     tp->offset);
+			if (ret)
+				goto close_fail;
+			break;
+		}
+
 		/* the data must be the file content at tp->position */
 		data_ok = priv->read_data_len == tp->read_size &&
 			  isobusfs_cli_calculate_sum(priv->read_data,

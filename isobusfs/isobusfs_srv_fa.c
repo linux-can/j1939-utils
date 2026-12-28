@@ -1213,62 +1213,64 @@ free_res:
 	return ret;
 }
 
+/*
+ * ISO/DIS 11783-13:2021 C.3.4.1: a seek to before the start or past the end
+ * of the file is refused, and the file pointer does not move. The error is
+ * "Invalid Request Length", or "File pointer at end of file" for a seek past
+ * the end with the file pointer already at the end. A file pointer beyond the
+ * end, as the file got shorter, counts as at the end.
+ */
 static int isobusfs_srv_seek(struct isobusfs_srv_priv *priv,
 			     struct isobusfs_srv_handles *handle, int32_t offset,
 			     uint8_t position_mode)
 {
-	int whence;
-	off_t offs;
+	struct stat st;
+	int64_t pos;
+	off_t cur;
+
+	/*
+	 * The response reports handle->offset, also after a failed seek, and
+	 * Read File moves the file pointer without updating it.
+	 */
+	cur = lseek(handle->fd, 0, SEEK_CUR);
+	if (cur < 0 || fstat(handle->fd, &st) < 0) {
+		pr_warn("Failed to get the file position or size: %s",
+			strerror(errno));
+		return ISOBUSFS_ERR_OTHER;
+	}
+	handle->offset = cur;
 
 	switch (position_mode) {
 	case ISOBUSFS_FA_SEEK_SET:
-		whence = SEEK_SET;
-		if (offset < 0) {
-			pr_warn("Invalid offset. Offset must be positive.");
-			return ISOBUSFS_ERR_INVALID_REQUESTED_LENGHT;
-		}
+		pos = offset;
 		break;
 	case ISOBUSFS_FA_SEEK_CUR:
-		whence = SEEK_CUR;
-		if (offset < 0 && handle->offset < -offset) {
-			pr_warn("Invalid offset. Negative offset is too big.");
-			return ISOBUSFS_ERR_INVALID_REQUESTED_LENGHT;
-		}
+		pos = (int64_t)cur + offset;
 		break;
 	case ISOBUSFS_FA_SEEK_END:
-		whence = SEEK_END;
-		if (offset > 0) {
-			pr_warn("Invalid offset. Offset must be negative");
-			return ISOBUSFS_ERR_INVALID_REQUESTED_LENGHT;
-		}
+		pos = (int64_t)st.st_size + offset;
 		break;
 	default:
 		pr_warn("invalid position mode");
 		return ISOBUSFS_ERR_OTHER;
 	}
 
-	/* seek file */
-	offs = lseek(handle->fd, offset, whence);
-	if (offs < 0) {
-		pr_warn("Failed to seek file");
+	if (pos > st.st_size && cur >= st.st_size)
+		return ISOBUSFS_ERR_END_OF_FILE;
 
-		switch (offs) {
-		case EBADF:
-			return ISOBUSFS_ERR_INVALID_HANDLE;
-		case EINVAL:
-			return ISOBUSFS_ERR_INVALID_REQUESTED_LENGHT;
-		case ENXIO:
-			return ISOBUSFS_ERR_END_OF_FILE;
-		case EOVERFLOW:
-			return ISOBUSFS_ERR_OUT_OF_MEM;
-		case ESPIPE:
-			return ISOBUSFS_ERR_ACCESS_DENIED;
-		default:
-			return ISOBUSFS_ERR_OTHER;
-		}
+	if (pos < 0 || pos > st.st_size) {
+		pr_warn("Invalid offset %d, position mode %u", offset,
+			position_mode);
+		return ISOBUSFS_ERR_INVALID_REQUESTED_LENGHT;
 	}
 
-	handle->offset = offs;
+	if (lseek(handle->fd, pos, SEEK_SET) < 0) {
+		pr_warn("Failed to seek file: %s", strerror(errno));
+		/* C.3.4.3 gives this code if the file pointer cannot be moved */
+		return ISOBUSFS_ERR_ON_READ;
+	}
+
+	handle->offset = pos;
 
 	return ISOBUSFS_ERR_SUCCESS;
 }
