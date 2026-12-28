@@ -3429,6 +3429,163 @@ test_fail:
 	return ret;
 }
 
+struct isobusfs_cli_test_ap_case {
+	const char *path;
+	uint8_t flags;
+	/* bytes the first Read File after the open returns */
+	uint32_t length;
+	/* file pointer after that read */
+	uint32_t position;
+};
+
+#define TEST_AP_READ_SIZE	4
+
+/*
+ * Append puts the file pointer at the end of the file, random access at
+ * its start (ISO/DIS 11783-13:2021 B.14, C.3.3.1 examples 3, 4, 7 and 8).
+ * So the first read after an open for appending is at the end of the file:
+ * no data and "File pointer at end of file" (C.3.5.1). An open for writing
+ * only cannot read, so it has no row. The vol2 rows need the writeable
+ * volume, as the test before.
+ */
+static const struct isobusfs_cli_test_ap_case test_ap_cases[] = {
+	{ "\\\\vol1\\dir1\\dir2\\file1k", ISOBUSFS_FA_OPEN_FILE_RO,
+	  TEST_AP_READ_SIZE,
+	  .position = TEST_AP_READ_SIZE },
+	{ "\\\\vol1\\dir1\\dir2\\file1k",
+	  ISOBUSFS_FA_OPEN_FILE_RO | ISOBUSFS_FA_OPEN_APPEND, 0,
+	  .position = 1024 },
+	{ "\\\\vol2\\rw_file", ISOBUSFS_FA_OPEN_FILE_WR, TEST_AP_READ_SIZE,
+	  .position = TEST_AP_READ_SIZE },
+	{ "\\\\vol2\\rw_file", ISOBUSFS_FA_OPEN_FILE_WR | ISOBUSFS_FA_OPEN_APPEND,
+	  0,
+	  .position = 1024 },
+};
+
+static int isobusfs_cli_test_ap(struct isobusfs_priv *priv, bool *complete)
+{
+	static unsigned int idx;
+	const struct isobusfs_cli_test_ap_case *tc;
+	struct timespec current_time;
+	uint8_t expected_error;
+	int ret;
+
+	clock_gettime(CLOCK_MONOTONIC, &current_time);
+
+	switch (priv->state) {
+	case ISOBUSFS_CLI_STATE_SELFTEST:
+		idx = 0;
+		break;
+	case ISOBUSFS_CLI_STATE_WAIT_OF_RESP:
+	case ISOBUSFS_CLI_STATE_WAIT_CF_RESP:
+	case ISOBUSFS_CLI_STATE_WAIT_RF_RESP:
+	case ISOBUSFS_CLI_STATE_WAIT_SF_RESP:
+		if (current_time.tv_sec - test_start_time.tv_sec >= 5) {
+			ret = -ETIMEDOUT;
+			if (priv->state == ISOBUSFS_CLI_STATE_WAIT_RF_RESP ||
+			    priv->state == ISOBUSFS_CLI_STATE_WAIT_SF_RESP)
+				goto close_fail;
+			goto test_fail;
+		}
+		return 0;
+	case ISOBUSFS_CLI_STATE_OF_DONE:
+		test_start_time = current_time;
+		ret = isobusfs_cli_fa_rf_req(priv, priv->handle,
+					     TEST_AP_READ_SIZE);
+		if (ret)
+			goto close_fail;
+		return 0;
+	case ISOBUSFS_CLI_STATE_RF_DONE:
+		tc = &test_ap_cases[idx];
+		free(priv->read_data);
+		priv->read_data = NULL;
+		expected_error = tc->length ? ISOBUSFS_ERR_SUCCESS :
+					      ISOBUSFS_ERR_END_OF_FILE;
+		if (priv->read_data_len != tc->length ||
+		    priv->error_code != expected_error) {
+			pr_err("append pointer test failed: %s, flags 0x%02x: %zu bytes, error code %d, expected %u bytes, error code %d",
+			       tc->path, tc->flags, priv->read_data_len,
+			       priv->error_code, tc->length, expected_error);
+			ret = -EINVAL;
+			goto close_fail;
+		}
+
+		/* a seek by 0 reports the file pointer */
+		test_start_time = current_time;
+		ret = isobusfs_cli_fa_sf_req(priv, priv->handle,
+					     ISOBUSFS_FA_SEEK_CUR, 0);
+		if (ret)
+			goto close_fail;
+		return 0;
+	case ISOBUSFS_CLI_STATE_SF_DONE:
+		tc = &test_ap_cases[idx];
+		if (priv->read_offset != tc->position) {
+			pr_err("append pointer test failed: %s, flags 0x%02x: file pointer %u, expected %u",
+			       tc->path, tc->flags, priv->read_offset,
+			       tc->position);
+			ret = -EINVAL;
+			goto close_fail;
+		}
+
+		test_start_time = current_time;
+		ret = isobusfs_cli_fa_cf_req(priv, priv->handle);
+		if (ret)
+			goto test_fail;
+		return 0;
+	case ISOBUSFS_CLI_STATE_CF_DONE:
+		idx++;
+		break;
+	case ISOBUSFS_CLI_STATE_OF_FAIL:
+		pr_err("append pointer test failed: cannot open %s, flags 0x%02x, error code %d",
+		       test_ap_cases[idx].path, test_ap_cases[idx].flags,
+		       priv->error_code);
+		ret = -EINVAL;
+		goto test_fail;
+	case ISOBUSFS_CLI_STATE_RF_FAIL:
+		pr_err("append pointer test failed: cannot read %s, error code %d",
+		       test_ap_cases[idx].path, priv->error_code);
+		ret = -EINVAL;
+		goto close_fail;
+	case ISOBUSFS_CLI_STATE_SF_FAIL:
+		pr_err("append pointer test failed: cannot seek in %s, error code %d",
+		       test_ap_cases[idx].path, priv->error_code);
+		ret = -EINVAL;
+		goto close_fail;
+	case ISOBUSFS_CLI_STATE_CF_FAIL:
+		pr_err("append pointer test failed: cannot close %s, error code %d",
+		       test_ap_cases[idx].path, priv->error_code);
+		ret = -EINVAL;
+		goto test_fail;
+	default:
+		pr_err("%s:%i: unknown state: %d", __func__, __LINE__,
+		       priv->state);
+		ret = -EINVAL;
+		goto test_fail;
+	}
+
+	/* SELFTEST or CF_DONE: open the next file */
+	if (idx == ARRAY_SIZE(test_ap_cases)) {
+		*complete = true;
+		return 0;
+	}
+
+	tc = &test_ap_cases[idx];
+	test_start_time = current_time;
+	ret = isobusfs_cli_fa_of_req(priv, tc->path, strlen(tc->path),
+				     tc->flags);
+	if (ret)
+		goto test_fail;
+
+	return 0;
+
+close_fail:
+	/* do not leave the file open on the server */
+	isobusfs_cli_fa_cf_req(priv, priv->handle);
+test_fail:
+	*complete = true;
+	return ret;
+}
+
 struct isobusfs_cli_test_case test_cases[] = {
 	{ isobusfs_cli_test_connect, "Server connection" },
 	{ isobusfs_cli_test_property_req, "Server property request" },
@@ -3444,6 +3601,7 @@ struct isobusfs_cli_test_case test_cases[] = {
 	{ isobusfs_cli_test_cr, "Client removal" },
 	{ isobusfs_cli_test_ch, "Closed handle" },
 	{ isobusfs_cli_test_ow, "Open for writing" },
+	{ isobusfs_cli_test_ap, "Append pointer" },
 	{ isobusfs_cli_test_hl, "Handle limit" },
 };
 

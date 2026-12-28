@@ -637,6 +637,16 @@ static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 			/* Invalid access (not a regular file) */
 			return ISOBUSFS_ERR_INVALID_ACCESS;
 		}
+
+		/*
+		 * B.14: append puts the file pointer at the end of the file,
+		 * also for reading. O_APPEND only moves it for a write.
+		 */
+		if ((flags & ISOBUSFS_FA_OPEN_APPEND) &&
+		    lseek(fd, 0, SEEK_END) < 0) {
+			close(fd);
+			return ISOBUSFS_ERR_OTHER;
+		}
 	}
 
 	/* Request the file, which also handles refcount and client list 
