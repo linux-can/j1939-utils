@@ -646,6 +646,52 @@ static struct isobusfs_cli_test_of_path test_of_patterns[] = {
 	  ISOBUSFS_ERR_ACCESS_DENIED, .may_fail = true },
 	{ "\\\\vol1\\dir1\\\\..\\MCMC9999\\file0", 0, false,
 	  ISOBUSFS_ERR_ACCESS_DENIED, .may_fail = true },
+	/*
+	 * The volume of isobusfs_create_test_dirs.sh is not writeable: no
+	 * write access and no create flag (C.3.3.3). The seek and read tests
+	 * after this one read file1k, so a truncated file fails there too.
+	 */
+	{ "\\\\vol1\\dir1\\dir2\\file1k", ISOBUSFS_FA_OPEN_FILE_WR, false,
+	  ISOBUSFS_ERR_ACCESS_DENIED },
+	{ "\\\\vol1\\dir1\\dir2\\file1k", ISOBUSFS_FA_OPEN_FILE_WO, false,
+	  ISOBUSFS_ERR_ACCESS_DENIED },
+	/* a path on the current volume */
+	{ "\\dir1\\dir2\\file1k", ISOBUSFS_FA_OPEN_FILE_WR, false,
+	  ISOBUSFS_ERR_ACCESS_DENIED },
+	{ "\\\\vol1\\dir1\\dir2\\file1k",
+	  ISOBUSFS_FA_OPEN_FILE_WR | ISOBUSFS_FA_OPEN_APPEND, false,
+	  ISOBUSFS_ERR_ACCESS_DENIED },
+	{ "\\\\vol1\\dir1\\dir2\\file1k",
+	  ISOBUSFS_FA_OPEN_FILE_WO | ISOBUSFS_FA_OPEN_APPEND, false,
+	  ISOBUSFS_ERR_ACCESS_DENIED },
+	{ "\\\\vol1\\dir1\\dir2\\file0", ISOBUSFS_FA_CREATE_FILE_DIR, false,
+	  ISOBUSFS_ERR_ACCESS_DENIED },
+	{ "\\\\vol1\\dir1\\dir2\\new_file", ISOBUSFS_FA_CREATE_FILE_DIR, false,
+	  ISOBUSFS_ERR_ACCESS_DENIED },
+	{ "\\\\vol1\\dir1\\dir2\\new_file",
+	  ISOBUSFS_FA_OPEN_FILE_WO | ISOBUSFS_FA_CREATE_FILE_DIR, false,
+	  ISOBUSFS_ERR_ACCESS_DENIED },
+	{ "\\\\vol1\\dir1\\new_dir\\",
+	  ISOBUSFS_FA_OPEN_DIR | ISOBUSFS_FA_CREATE_FILE_DIR, false,
+	  ISOBUSFS_ERR_ACCESS_DENIED },
+	/* no new volume in the volume list (C.3.3.3) */
+	{ "\\\\newvol", ISOBUSFS_FA_OPEN_DIR | ISOBUSFS_FA_CREATE_FILE_DIR, false,
+	  ISOBUSFS_ERR_ACCESS_DENIED },
+	{ "\\\\newvol\\", ISOBUSFS_FA_OPEN_DIR | ISOBUSFS_FA_CREATE_FILE_DIR,
+	  false, ISOBUSFS_ERR_ACCESS_DENIED },
+	/* and nothing was created */
+	{ "\\\\vol1\\dir1\\dir2\\new_file", 0, false,
+	  ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND },
+	{ "\\\\vol1\\dir1\\new_dir\\", ISOBUSFS_FA_OPEN_DIR, false,
+	  ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND },
+	/* a new file or directory on a volume that does not exist */
+	{ "\\\\novol\\file0", ISOBUSFS_FA_CREATE_FILE_DIR, false,
+	  ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND },
+	{ "\\\\novol\\new_dir", ISOBUSFS_FA_OPEN_DIR | ISOBUSFS_FA_CREATE_FILE_DIR,
+	  false, ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND },
+	/* a volume that does not exist is "not found" for writing, too */
+	{ "\\\\novol\\file0", ISOBUSFS_FA_OPEN_FILE_WR, false,
+	  ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND },
 	/* a volume that does not exist */
 	{ "\\\\novol\\file0", 0, false, ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND },
 	/* the volume list is a directory, not a file */

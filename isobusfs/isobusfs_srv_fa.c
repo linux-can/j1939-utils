@@ -451,6 +451,43 @@ bool isobusfs_srv_fa_mfs_denied(struct isobusfs_srv_priv *priv,
 	return false;
 }
 
+/*
+ * ISO/DIS 11783-13:2021 C.3.3.3: Open File for writing, or with the create
+ * flag, is refused with "Access denied" on a volume that is not writeable
+ * (--writeable-volume). C.3.3.3 also allows "Volume out of free space" for an
+ * existing file; "Access denied" names the read-only volume and covers the
+ * create flag as well. The volume that the path names counts: a volume inside
+ * a writeable one can be written through the outer one. Creating a new volume,
+ * a path of only a volume name, is refused as well. Any other path on an
+ * unknown volume is left to the path conversion; @pattern is the last name of
+ * such a path if isobusfs_srv_split_pattern() took it off, or NULL.
+ */
+static bool isobusfs_srv_fa_write_denied(struct isobusfs_srv_priv *priv,
+					 const char *abs_path,
+					 const char *pattern, uint8_t flags)
+{
+	uint8_t access_type = FIELD_GET(ISOBUSFS_FA_OPEN_MASK, flags);
+	struct isobusfs_srv_volume *volume;
+	const char *name_end;
+
+	if (access_type != ISOBUSFS_FA_OPEN_FILE_WO &&
+	    access_type != ISOBUSFS_FA_OPEN_FILE_WR &&
+	    !(flags & ISOBUSFS_FA_CREATE_FILE_DIR))
+		return false;
+
+	volume = isobusfs_srv_find_volume(priv, abs_path, strlen(abs_path));
+	if (volume)
+		return !volume->writeable;
+
+	/* the name after "\\", with or without a "\" behind it */
+	if (!(flags & ISOBUSFS_FA_CREATE_FILE_DIR) || pattern ||
+	    strlen(abs_path) < 3)
+		return false;
+	name_end = strchr(abs_path + 2, '\\');
+
+	return !name_end || name_end[1] == '\0';
+}
+
 static int isobusfs_srv_fa_open_directory(struct isobusfs_srv_priv *priv,
 					  struct isobusfs_srv_client *client,
 					  const char *path, size_t path_len,
@@ -572,8 +609,10 @@ static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 		if (fd < 0) {
 			switch (errno) {
 			case EACCES:
+			case EROFS:
 				return ISOBUSFS_ERR_ACCESS_DENIED;
 			case EINVAL:
+			case EISDIR:
 				return ISOBUSFS_ERR_INVALID_ACCESS;
 			case EMFILE:
 			case ENFILE:
@@ -723,7 +762,8 @@ static int isobusfs_srv_fa_open_file_req(struct isobusfs_srv_priv *priv,
 	pr_debug("< rx: Open File Request. from client 0x%2x: %.*s. Current directory: %s",
 		 client->addr, name_len, req->name, client->current_dir);
 
-	if (isobusfs_srv_fa_mfs_denied(priv, client, abs_path)) {
+	if (isobusfs_srv_fa_mfs_denied(priv, client, abs_path) ||
+	    isobusfs_srv_fa_write_denied(priv, abs_path, pattern, req->flags)) {
 		free(pattern);
 		error_code = ISOBUSFS_ERR_ACCESS_DENIED;
 		goto send_response;
