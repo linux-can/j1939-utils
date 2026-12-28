@@ -563,6 +563,7 @@ static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 	char linux_path[ISOBUSFS_SRV_MAX_PATH_LEN];
 	struct isobusfs_srv_handles *hdl;
 	struct stat file_stat;
+	bool truncate_file = false;
 	int open_flags = 0;
 	int file_index;
 	int ret, fd;
@@ -584,11 +585,11 @@ static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 		break;
 	case ISOBUSFS_FA_OPEN_FILE_WO:
 		open_flags |= O_WRONLY;
+		/* C.3.3.1: writing only, with random access, empties the file */
+		truncate_file = !(flags & ISOBUSFS_FA_OPEN_APPEND);
 		break;
 	case ISOBUSFS_FA_OPEN_FILE_WR:
 		open_flags |= O_RDWR;
-		if (!(flags & ISOBUSFS_FA_OPEN_APPEND))
-			open_flags |= O_TRUNC;
 		break;
 	default:
 		return ISOBUSFS_ERR_INVALID_ACCESS;
@@ -646,6 +647,16 @@ static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 	if (file_index < 0) {
 		close(fd);
 		return file_index;
+	}
+
+	/*
+	 * Only now, so that a refused open leaves the file as it was. A file
+	 * that is already open keeps its content and its open mode.
+	 */
+	if (truncate_file && !hdl && ftruncate(fd, 0) < 0) {
+		ret = -errno;
+		isobusfs_srv_release_handle(priv, client, file_index);
+		return linux_error_to_isobusfs_error(ret);
 	}
 
 	*handle = (uint8_t)file_index;

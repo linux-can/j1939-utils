@@ -625,10 +625,14 @@ static struct isobusfs_cli_test_of_path test_of_patterns[] = {
 	{ "\\\\vol1\\mcmc9999\\file0", 0, false, ISOBUSFS_ERR_ACCESS_DENIED },
 	{ "\\\\vol1\\MCMC9999.\\file0", 0, false, ISOBUSFS_ERR_ACCESS_DENIED },
 	{ "\\\\vol1\\MCMC9999..\\file0", 0, false, ISOBUSFS_ERR_ACCESS_DENIED },
-	/* also for write access; without truncation, as the file is kept */
-	{ "\\\\vol1\\MCMC9999\\file0", ISOBUSFS_FA_OPEN_FILE_WO, false,
+	/*
+	 * Also for write access, on the writeable volume; without
+	 * truncation, as the file is kept.
+	 */
+	{ "\\\\vol2\\MCMC9999\\file0",
+	  ISOBUSFS_FA_OPEN_FILE_WO | ISOBUSFS_FA_OPEN_APPEND, false,
 	  ISOBUSFS_ERR_ACCESS_DENIED },
-	{ "\\\\vol1\\MCMC9999\\file0",
+	{ "\\\\vol2\\MCMC9999\\file0",
 	  ISOBUSFS_FA_OPEN_FILE_WR | ISOBUSFS_FA_OPEN_APPEND, false,
 	  ISOBUSFS_ERR_ACCESS_DENIED },
 	{ "\\\\vol1\\dir1\\..\\MCMC9999\\", ISOBUSFS_FA_OPEN_DIR, false,
@@ -647,7 +651,7 @@ static struct isobusfs_cli_test_of_path test_of_patterns[] = {
 	{ "\\\\vol1\\dir1\\\\..\\MCMC9999\\file0", 0, false,
 	  ISOBUSFS_ERR_ACCESS_DENIED, .may_fail = true },
 	/*
-	 * The volume of isobusfs_create_test_dirs.sh is not writeable: no
+	 * vol1 of isobusfs_create_test_dirs.sh is not writeable: no
 	 * write access and no create flag (C.3.3.3). The seek and read tests
 	 * after this one read file1k, so a truncated file fails there too.
 	 */
@@ -684,6 +688,9 @@ static struct isobusfs_cli_test_of_path test_of_patterns[] = {
 	  ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND },
 	{ "\\\\vol1\\dir1\\new_dir\\", ISOBUSFS_FA_OPEN_DIR, false,
 	  ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND },
+	/* a directory on a writeable volume, opened as a file for writing */
+	{ "\\\\vol2\\", ISOBUSFS_FA_OPEN_FILE_WR, false,
+	  ISOBUSFS_ERR_INVALID_ACCESS },
 	/* a new file or directory on a volume that does not exist */
 	{ "\\\\novol\\file0", ISOBUSFS_FA_CREATE_FILE_DIR, false,
 	  ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND },
@@ -3090,21 +3097,35 @@ test_fail:
 	return ret;
 }
 
+/* the files of vol2 in isobusfs_create_test_dirs.sh */
+#define TEST_WVOL_FILE_SIZE	1024
+/* one byte more than a file of vol2, so a read shows its full length */
+#define TEST_WVOL_READ_SIZE	(TEST_WVOL_FILE_SIZE + 1)
+
 #define TEST_HL_PATH	"\\\\vol1\\dir1\\dir2\\"
+#define TEST_HL_FILE	"\\\\vol2\\hl_file"
 /* B.10: a handle is one byte and 255 is no handle */
 #define TEST_HL_MAX	255
+
+enum isobusfs_cli_test_hl_step {
+	TEST_HL_FILL,
+	TEST_HL_WRITE,
+	TEST_HL_READ,
+};
 
 /*
  * Every Open Directory gets its own handle, so opening one directory
  * until the server refuses fills its handle table. The refusal is "Too
  * many files open" (ISO/DIS 11783-13:2021 B.9), not before the number of
  * open files the server announced (B.6), as no other handle is open
- * then, and at the latest when all TEST_HL_MAX handles are in use. Then
- * all handles are closed again. On a failure they stay open: this is the
- * last test.
+ * then, and at the latest when all TEST_HL_MAX handles are in use. An
+ * open for writing only is refused then too, and must not have emptied
+ * the file (C.3.3.1). Then all handles are closed again, and the file is
+ * read. On a failure the handles stay open: this is the last test.
  */
 static int isobusfs_cli_test_hl(struct isobusfs_priv *priv, bool *complete)
 {
+	static enum isobusfs_cli_test_hl_step step;
 	static uint8_t handles[TEST_HL_MAX];
 	static unsigned int opened, closed;
 	struct timespec current_time;
@@ -3114,10 +3135,29 @@ static int isobusfs_cli_test_hl(struct isobusfs_priv *priv, bool *complete)
 
 	switch (priv->state) {
 	case ISOBUSFS_CLI_STATE_SELFTEST:
+		step = TEST_HL_FILL;
 		opened = 0;
 		closed = 0;
 		/* fall through */
 	case ISOBUSFS_CLI_STATE_OF_DONE:
+		if (priv->state == ISOBUSFS_CLI_STATE_OF_DONE &&
+		    step == TEST_HL_WRITE) {
+			pr_err("handle limit test failed: %s opened for writing beyond the limit",
+			       TEST_HL_FILE);
+			ret = -EINVAL;
+			goto test_fail;
+		}
+
+		if (priv->state == ISOBUSFS_CLI_STATE_OF_DONE &&
+		    step == TEST_HL_READ) {
+			test_start_time = current_time;
+			ret = isobusfs_cli_fa_rf_req(priv, priv->handle,
+						     TEST_WVOL_READ_SIZE);
+			if (ret)
+				goto test_fail;
+			break;
+		}
+
 		if (priv->state == ISOBUSFS_CLI_STATE_OF_DONE) {
 			if (opened == TEST_HL_MAX) {
 				pr_err("handle limit test failed: more than %u handles",
@@ -3136,29 +3176,60 @@ static int isobusfs_cli_test_hl(struct isobusfs_priv *priv, bool *complete)
 			goto test_fail;
 		break;
 	case ISOBUSFS_CLI_STATE_OF_FAIL:
+		if (step == TEST_HL_READ) {
+			pr_err("handle limit test failed: cannot open %s, error code %d",
+			       TEST_HL_FILE, priv->error_code);
+			ret = -EINVAL;
+			goto test_fail;
+		}
+
 		if (priv->error_code != ISOBUSFS_ERR_TOO_MANY_FILES_OPEN) {
-			pr_err("handle limit test failed: open %u: error code %d, expected %d",
-			       opened + 1, priv->error_code,
+			pr_err("handle limit test failed: open %u%s: error code %d, expected %d",
+			       opened + 1,
+			       step == TEST_HL_WRITE ? " for writing" : "",
+			       priv->error_code,
 			       ISOBUSFS_ERR_TOO_MANY_FILES_OPEN);
 			ret = -EINVAL;
 			goto test_fail;
 		}
 
-		if (opened < priv->fs_max_open_files) {
-			pr_err("handle limit test failed: refused after %u handles, %u announced",
-			       opened, priv->fs_max_open_files);
-			ret = -EINVAL;
-			goto test_fail;
+		if (step == TEST_HL_FILL) {
+			if (opened < priv->fs_max_open_files) {
+				pr_err("handle limit test failed: refused after %u handles, %u announced",
+				       opened, priv->fs_max_open_files);
+				ret = -EINVAL;
+				goto test_fail;
+			}
+
+			pr_info("handle limit test: %u handles", opened);
+			step = TEST_HL_WRITE;
+			test_start_time = current_time;
+			ret = isobusfs_cli_fa_of_req(priv, TEST_HL_FILE,
+						     strlen(TEST_HL_FILE),
+						     ISOBUSFS_FA_OPEN_FILE_WO);
+			if (ret)
+				goto test_fail;
+			break;
 		}
 
-		pr_info("handle limit test: %u handles", opened);
-		/* fall through */
+		/* fall through: close all handles */
 	case ISOBUSFS_CLI_STATE_CF_DONE:
+		if (step == TEST_HL_READ) {
+			*complete = true;
+			break;
+		}
+
 		if (priv->state == ISOBUSFS_CLI_STATE_CF_DONE)
 			closed++;
 
 		if (closed == opened) {
-			*complete = true;
+			step = TEST_HL_READ;
+			test_start_time = current_time;
+			ret = isobusfs_cli_fa_of_req(priv, TEST_HL_FILE,
+						     strlen(TEST_HL_FILE),
+						     ISOBUSFS_FA_OPEN_FILE_RO);
+			if (ret)
+				goto test_fail;
 			break;
 		}
 
@@ -3167,8 +3238,30 @@ static int isobusfs_cli_test_hl(struct isobusfs_priv *priv, bool *complete)
 		if (ret)
 			goto test_fail;
 		break;
+	case ISOBUSFS_CLI_STATE_RF_DONE:
+		free(priv->read_data);
+		priv->read_data = NULL;
+		if (priv->read_data_len != TEST_WVOL_FILE_SIZE) {
+			pr_err("handle limit test failed: %s has %zu bytes, expected %u",
+			       TEST_HL_FILE, priv->read_data_len,
+			       TEST_WVOL_FILE_SIZE);
+			ret = -EINVAL;
+			goto test_fail;
+		}
+
+		test_start_time = current_time;
+		ret = isobusfs_cli_fa_cf_req(priv, priv->handle);
+		if (ret)
+			goto test_fail;
+		break;
+	case ISOBUSFS_CLI_STATE_RF_FAIL:
+		pr_err("handle limit test failed: cannot read %s, error code %d",
+		       TEST_HL_FILE, priv->error_code);
+		ret = -EINVAL;
+		goto test_fail;
 	case ISOBUSFS_CLI_STATE_WAIT_OF_RESP:
 	case ISOBUSFS_CLI_STATE_WAIT_CF_RESP:
+	case ISOBUSFS_CLI_STATE_WAIT_RF_RESP:
 		if (current_time.tv_sec - test_start_time.tv_sec >= 5) {
 			ret = -ETIMEDOUT;
 			goto test_fail;
@@ -3176,7 +3269,8 @@ static int isobusfs_cli_test_hl(struct isobusfs_priv *priv, bool *complete)
 		break;
 	case ISOBUSFS_CLI_STATE_CF_FAIL:
 		pr_err("handle limit test failed: cannot close handle %u, error code %d",
-		       handles[closed], priv->error_code);
+		       step == TEST_HL_READ ? priv->handle : handles[closed],
+		       priv->error_code);
 		ret = -EINVAL;
 		goto test_fail;
 	default:
@@ -3188,6 +3282,148 @@ static int isobusfs_cli_test_hl(struct isobusfs_priv *priv, bool *complete)
 
 	return 0;
 
+test_fail:
+	*complete = true;
+	return ret;
+}
+
+struct isobusfs_cli_test_ow_case {
+	const char *path;
+	uint8_t flags;
+	/* length of the file when it is read again */
+	uint32_t length;
+};
+
+/*
+ * On the writeable volume vol2, writing only, with random access, empties
+ * an existing file, and the other write accesses keep its content
+ * (ISO/DIS 11783-13:2021 C.3.3.1, examples 5 to 8). Each file is opened
+ * with the flags, closed, and read again. wo_file is empty after the first
+ * run: build the volumes again before the next one.
+ */
+static const struct isobusfs_cli_test_ow_case test_ow_cases[] = {
+	{ "\\\\vol2\\rw_file", ISOBUSFS_FA_OPEN_FILE_WR, TEST_WVOL_FILE_SIZE },
+	{ "\\\\vol2\\rw_file", ISOBUSFS_FA_OPEN_FILE_WR | ISOBUSFS_FA_OPEN_APPEND,
+	  TEST_WVOL_FILE_SIZE },
+	{ "\\\\vol2\\wa_file", ISOBUSFS_FA_OPEN_FILE_WO | ISOBUSFS_FA_OPEN_APPEND,
+	  TEST_WVOL_FILE_SIZE },
+	/* the create flag is allowed here, and keeps an existing file */
+	{ "\\\\vol2\\rw_file",
+	  ISOBUSFS_FA_OPEN_FILE_WR | ISOBUSFS_FA_CREATE_FILE_DIR,
+	  TEST_WVOL_FILE_SIZE },
+	/* not emptied by an earlier run, or the next row cannot fail */
+	{ "\\\\vol2\\wo_file", ISOBUSFS_FA_OPEN_FILE_RO, TEST_WVOL_FILE_SIZE },
+	{ "\\\\vol2\\wo_file", ISOBUSFS_FA_OPEN_FILE_WO, 0 },
+};
+
+static int isobusfs_cli_test_ow(struct isobusfs_priv *priv, bool *complete)
+{
+	static unsigned int idx;
+	static bool reading;
+	const struct isobusfs_cli_test_ow_case *tc;
+	uint8_t flags;
+	struct timespec current_time;
+	int ret;
+
+	clock_gettime(CLOCK_MONOTONIC, &current_time);
+
+	switch (priv->state) {
+	case ISOBUSFS_CLI_STATE_SELFTEST:
+		idx = 0;
+		reading = false;
+		break;
+	case ISOBUSFS_CLI_STATE_WAIT_OF_RESP:
+	case ISOBUSFS_CLI_STATE_WAIT_CF_RESP:
+	case ISOBUSFS_CLI_STATE_WAIT_RF_RESP:
+		if (current_time.tv_sec - test_start_time.tv_sec >= 5) {
+			ret = -ETIMEDOUT;
+			if (priv->state == ISOBUSFS_CLI_STATE_WAIT_RF_RESP)
+				goto close_fail;
+			goto test_fail;
+		}
+		return 0;
+	case ISOBUSFS_CLI_STATE_OF_DONE:
+		test_start_time = current_time;
+		if (reading) {
+			ret = isobusfs_cli_fa_rf_req(priv, priv->handle,
+						     TEST_WVOL_READ_SIZE);
+			if (ret)
+				goto close_fail;
+			return 0;
+		}
+
+		ret = isobusfs_cli_fa_cf_req(priv, priv->handle);
+		if (ret)
+			goto test_fail;
+		return 0;
+	case ISOBUSFS_CLI_STATE_RF_DONE:
+		tc = &test_ow_cases[idx];
+		free(priv->read_data);
+		priv->read_data = NULL;
+		if (priv->read_data_len != tc->length) {
+			pr_err("open for writing test failed: %s, flags 0x%02x: %zu bytes, expected %u%s",
+			       tc->path, tc->flags, priv->read_data_len,
+			       tc->length,
+			       tc->flags == ISOBUSFS_FA_OPEN_FILE_RO ?
+			       "; build the volumes again" : "");
+			ret = -EINVAL;
+			goto close_fail;
+		}
+
+		test_start_time = current_time;
+		ret = isobusfs_cli_fa_cf_req(priv, priv->handle);
+		if (ret)
+			goto test_fail;
+		return 0;
+	case ISOBUSFS_CLI_STATE_CF_DONE:
+		if (reading)
+			idx++;
+		reading = !reading;
+		break;
+	case ISOBUSFS_CLI_STATE_OF_FAIL:
+		pr_err("open for writing test failed: cannot open %s, flags 0x%02x, error code %d%s",
+		       test_ow_cases[idx].path,
+		       reading ? ISOBUSFS_FA_OPEN_FILE_RO : test_ow_cases[idx].flags,
+		       priv->error_code,
+		       priv->error_code == ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND ?
+		       "; the server needs vol2 of isobusfs_create_test_dirs.sh" : "");
+		ret = -EINVAL;
+		goto test_fail;
+	case ISOBUSFS_CLI_STATE_RF_FAIL:
+		pr_err("open for writing test failed: cannot read %s, error code %d",
+		       test_ow_cases[idx].path, priv->error_code);
+		ret = -EINVAL;
+		goto close_fail;
+	case ISOBUSFS_CLI_STATE_CF_FAIL:
+		pr_err("open for writing test failed: cannot close %s, error code %d",
+		       test_ow_cases[idx].path, priv->error_code);
+		ret = -EINVAL;
+		goto test_fail;
+	default:
+		pr_err("%s:%i: unknown state: %d", __func__, __LINE__,
+		       priv->state);
+		ret = -EINVAL;
+		goto test_fail;
+	}
+
+	/* SELFTEST or CF_DONE: open the next file, or read it again */
+	if (idx == ARRAY_SIZE(test_ow_cases)) {
+		*complete = true;
+		return 0;
+	}
+
+	tc = &test_ow_cases[idx];
+	flags = reading ? ISOBUSFS_FA_OPEN_FILE_RO : tc->flags;
+	test_start_time = current_time;
+	ret = isobusfs_cli_fa_of_req(priv, tc->path, strlen(tc->path), flags);
+	if (ret)
+		goto test_fail;
+
+	return 0;
+
+close_fail:
+	/* do not leave the file open on the server */
+	isobusfs_cli_fa_cf_req(priv, priv->handle);
 test_fail:
 	*complete = true;
 	return ret;
@@ -3207,6 +3443,7 @@ struct isobusfs_cli_test_case test_cases[] = {
 	{ isobusfs_cli_test_tan, "Repeated TAN" },
 	{ isobusfs_cli_test_cr, "Client removal" },
 	{ isobusfs_cli_test_ch, "Closed handle" },
+	{ isobusfs_cli_test_ow, "Open for writing" },
 	{ isobusfs_cli_test_hl, "Handle limit" },
 };
 
