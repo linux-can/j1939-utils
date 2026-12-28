@@ -874,9 +874,8 @@ test_fail:
 /*
  * vol2 of the selftest lies inside vol1, so one file is open through both
  * volumes. C.1.7: each volume is "In use" while a file is open through it;
- * the server counts the volume a file was opened through. The server gives
- * each volume its own handle; the test only requires that both volumes
- * report "In use".
+ * the server counts the volume each handle was opened through. The test only
+ * requires that both volumes report "In use".
  */
 enum isobusfs_cli_test_two_vol_op {
 	TEST_TWO_VOL_OPEN,
@@ -930,8 +929,9 @@ static const struct isobusfs_cli_test_two_vol_step test_two_vol_steps[] = {
 	TWO_VOL_OPEN("\\\\vol1\\dir1\\dir2\\file0", 2, 0),
 	TWO_VOL_CLOSE(2, TWO_VOL_NO_SLOT),
 	/*
-	 * The same file through the same volume may get the same handle. The
-	 * server then counts one open for the client, so it is closed once.
+	 * The same file through the same volume: isobusfs-srv gives it another
+	 * handle. A server that gives the same one is tolerated; the handle is
+	 * then closed once.
 	 */
 	TWO_VOL_OPEN("\\\\vol1\\vol2\\file0", 3, TWO_VOL_NO_SLOT),
 	TWO_VOL_CLOSE(3, 0),
@@ -2263,24 +2263,26 @@ test_fail:
 /*
  * Two more clients on their own sockets, at the two addresses after the
  * client's own: A, then B, so that the server puts B into a slot after A's.
- * A changes its current directory, marks \\vol1 as used by it, opens a file
- * and one of its own and stays silent until the server drops it, while B
- * opens another file, opens A's file too, reads from its own file before and
- * after, reads A's file after, and opens a third one. Then A comes back. B's
- * read after A left must return the next word of its file: a server that
- * moves the clients in its table when one is removed leaves B's handles with
- * B's old slot, and B gets an error for its own handle. B's open of A's file
- * must get A's handle, as the server gives a client the handle of a file
- * that is open already, and B's read of it after A left must still work: the
- * server must drop only A from a handle it shares. B's open of the third
- * file, after B closed A's file, must get that handle, which shows that the
- * server dropped A from it. B's first open has the TAN of A's last open, and
- * B repeats its first read with the same TAN, which must return the same
- * word again: the server keeps the last request and response of each client
- * apart. Once B closed its files, \\vol1 must be "Present", which shows that
- * the server also closed A's own file and dropped A's use of the volume. A,
- * back in its old slot, must have the current directory it had at the start,
- * not the one it changed to.
+ * Both open files, then A stays silent until the server drops it, while B
+ * keeps itself known. Then A comes back. What the steps show:
+ *
+ * - B's first open has the TAN of A's last open, and B repeats its first read
+ *   with the same TAN, which must return the same word again: the server keeps
+ *   the last request and response of each client apart.
+ * - B's open of A's file must get another handle than A's.
+ * - B's open for writing of the file that A has open for writing must be
+ *   "Access denied" (C.3.3.3).
+ * - B's read after A left must return the next word of its file: a server that
+ *   moves the clients in its table when one is removed leaves B's handles with
+ *   B's old slot, and B gets an error for its own handle.
+ * - B's read of A's file after A left must work: the server must close only
+ *   A's handle of that file.
+ * - B's open of the third file must get A's handle number, which shows that
+ *   the server closed A's handle.
+ * - Once B closed its files, \\vol1 must be "Present", which shows that the
+ *   server also closed A's own file and dropped A's use of the volume.
+ * - A, back in its old slot, must have the current directory it had at the
+ *   start, not the one it changed to.
  *
  * The test sends from the two addresses without an address claim. So it
  * runs on vcan or vxcan, and on another CAN interface only with
@@ -2288,16 +2290,17 @@ test_fail:
  * a static client address (-a); with a NAME it is skipped.
  *
  * Another server can fail this test and still follow the standard: the
- * handle numbers, the shared handle and "In use" for a volume that is only
- * marked as used are choices of isobusfs-srv. The test also expects each
- * Volume Status Response at the client that asked, as isobusfs-srv sends it.
- * ISO/DIS 11783-13:2021, C.1.7 wants it at the global address when the
- * request changed the status.
+ * handle numbers and "In use" for a volume that is only marked as used are
+ * choices of isobusfs-srv. The test also expects each Volume Status Response
+ * at the client that asked, as isobusfs-srv sends it. ISO/DIS 11783-13:2021,
+ * C.1.7 wants it at the global address when the request changed the status.
  */
 #define TEST_CR_A_PATH		"\\\\vol1\\dir1\\dir2\\file0"
 /* A's own file, on \\vol1 too */
 #define TEST_CR_A_OWN_PATH	"\\\\vol1\\vol2\\file0"
 #define TEST_CR_PATH		"\\\\vol1\\dir1\\dir2\\file1k"
+/* opened for writing by A, and refused to B */
+#define TEST_CR_WRITE_PATH	"\\\\vol2\\rw_file"
 #define TEST_CR_THIRD_PATH	"\\\\vol1\\dir1\\dir2\\file1m"
 #define TEST_CR_DIR		"\\\\vol1\\dir1"
 #define TEST_CR_VOLUME		"\\\\vol1"
@@ -2318,14 +2321,16 @@ enum isobusfs_cli_test_cr_step {
 	TEST_CR_A_VOLUME,
 	TEST_CR_A_OPEN,
 	TEST_CR_A_OPEN_OWN,
+	TEST_CR_A_OPEN_WRITE,
 	TEST_CR_B_OPEN,
-	TEST_CR_B_OPEN_SHARED,
+	TEST_CR_B_OPEN_A_PATH,
+	TEST_CR_B_OPEN_WRITE,
 	TEST_CR_B_READ,
 	TEST_CR_B_READ_AGAIN,
 	TEST_CR_SILENCE,
 	TEST_CR_B_READ_AFTER,
-	TEST_CR_B_READ_SHARED,
-	TEST_CR_B_CLOSE_SHARED,
+	TEST_CR_B_READ_A_PATH,
+	TEST_CR_B_CLOSE_A_PATH,
 	TEST_CR_B_OPEN_THIRD,
 	TEST_CR_B_CLOSE_THIRD,
 	TEST_CR_B_CLOSE,
@@ -2339,14 +2344,16 @@ static const char * const test_cr_step_names[] = {
 	[TEST_CR_A_VOLUME] = "volume status request of A",
 	[TEST_CR_A_OPEN] = "open by A",
 	[TEST_CR_A_OPEN_OWN] = "open of its own file by A",
+	[TEST_CR_A_OPEN_WRITE] = "open for writing by A",
 	[TEST_CR_B_OPEN] = "open by B",
-	[TEST_CR_B_OPEN_SHARED] = "open of A's file by B",
+	[TEST_CR_B_OPEN_A_PATH] = "open of A's file by B",
+	[TEST_CR_B_OPEN_WRITE] = "second open for writing by B",
 	[TEST_CR_B_READ] = "read by B",
 	[TEST_CR_B_READ_AGAIN] = "repeated read by B",
 	[TEST_CR_SILENCE] = "silence of A",
 	[TEST_CR_B_READ_AFTER] = "read by B after A left",
-	[TEST_CR_B_READ_SHARED] = "read of A's file by B after A left",
-	[TEST_CR_B_CLOSE_SHARED] = "close of A's file by B",
+	[TEST_CR_B_READ_A_PATH] = "read of A's file by B after A left",
+	[TEST_CR_B_CLOSE_A_PATH] = "close of A's file by B",
 	[TEST_CR_B_OPEN_THIRD] = "open of the third file by B",
 	[TEST_CR_B_CLOSE_THIRD] = "close of the third file by B",
 	[TEST_CR_B_CLOSE] = "close by B",
@@ -2446,7 +2453,8 @@ static int isobusfs_cli_test_cr_volume(int sock, uint8_t mode)
 		-errno : 0;
 }
 
-static int isobusfs_cli_test_cr_open(int sock, uint8_t tan, const char *path)
+static int isobusfs_cli_test_cr_open(int sock, uint8_t tan, const char *path,
+				     uint8_t flags)
 {
 	size_t len = strlen(path);
 	/* the longest of the paths */
@@ -2458,7 +2466,7 @@ static int isobusfs_cli_test_cr_open(int sock, uint8_t tan, const char *path)
 		isobusfs_cg_function_to_buf(ISOBUSFS_CG_FILE_ACCESS,
 					    ISOBUSFS_FA_F_OPEN_FILE_REQ);
 	req->tan = tan;
-	req->flags = ISOBUSFS_FA_OPEN_FILE_RO;
+	req->flags = flags;
 	req->name_len = htole16(len);
 	memcpy(req->name, path, len);
 
@@ -2542,13 +2550,16 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 	static uint8_t cd[64];
 	static size_t cd_len;
 	static int sock_a = -1, sock_b = -1;
-	static uint8_t handle_a, handle_b, handle_shared, handle_third, tan;
-	static bool started, b_open, shared_open, third_open;
+	static uint8_t handle_a, handle_b, handle_b_on_a, handle_third, tan;
+	/* all handles of A, closed if the test fails */
+	static uint8_t a_handles[3];
+	static unsigned int a_handle_count;
+	static bool started, b_open, b_on_a_open, third_open;
 	uint8_t buf[64];
 	struct isobusfs_read_file_response *rf = (void *)buf;
 	struct isobusfs_dh_get_cd_res *gcd = (void *)buf;
 	struct timespec now;
-	uint8_t cg, function, error_code, volume_status;
+	uint8_t cg, function, error_code, expected_error, volume_status;
 	bool is_volume;
 	int sock;
 	uint8_t addr;
@@ -2591,8 +2602,9 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 			goto sock_failed;
 		sock_b = ret;
 
+		a_handle_count = 0;
 		b_open = false;
-		shared_open = false;
+		b_on_a_open = false;
 		third_open = false;
 		started = true;
 
@@ -2619,6 +2631,8 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 		if (timespec_diff_ms(&now, &since) < TEST_CR_SILENCE_MS)
 			return 0;
 
+		/* the server dropped A and closed its handles */
+		a_handle_count = 0;
 		ret = isobusfs_cli_test_cr_read(sock_b, ++tan, handle_b);
 		if (ret)
 			goto send_failed;
@@ -2654,8 +2668,10 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 		break;
 	case TEST_CR_A_OPEN:
 	case TEST_CR_A_OPEN_OWN:
+	case TEST_CR_A_OPEN_WRITE:
 	case TEST_CR_B_OPEN:
-	case TEST_CR_B_OPEN_SHARED:
+	case TEST_CR_B_OPEN_A_PATH:
+	case TEST_CR_B_OPEN_WRITE:
 	case TEST_CR_B_OPEN_THIRD:
 		cg = ISOBUSFS_CG_FILE_ACCESS;
 		function = ISOBUSFS_FA_F_OPEN_FILE_RES;
@@ -2663,7 +2679,7 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 	case TEST_CR_B_READ:
 	case TEST_CR_B_READ_AGAIN:
 	case TEST_CR_B_READ_AFTER:
-	case TEST_CR_B_READ_SHARED:
+	case TEST_CR_B_READ_A_PATH:
 		cg = ISOBUSFS_CG_FILE_ACCESS;
 		function = ISOBUSFS_FA_F_READ_FILE_RES;
 		break;
@@ -2679,6 +2695,7 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 	case TEST_CR_A_VOLUME:
 	case TEST_CR_A_OPEN:
 	case TEST_CR_A_OPEN_OWN:
+	case TEST_CR_A_OPEN_WRITE:
 	case TEST_CR_A_GET_CD_AGAIN:
 		sock = sock_a;
 		break;
@@ -2706,9 +2723,14 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 	 */
 	volume_status = buf[1];
 	error_code = is_volume ? buf[3] : buf[2];
-	if (error_code) {
-		pr_err("client removal test failed: %s: error code %d",
-		       test_cr_step_names[step], error_code);
+	expected_error = step == TEST_CR_B_OPEN_WRITE ?
+			 ISOBUSFS_ERR_ACCESS_DENIED : ISOBUSFS_ERR_SUCCESS;
+	if (error_code != expected_error) {
+		pr_err("client removal test failed: %s: error code %d, expected %d",
+		       test_cr_step_names[step], error_code, expected_error);
+		if (step == TEST_CR_B_OPEN_WRITE && !error_code)
+			isobusfs_cli_test_cr_close(sock_b, ++tan,
+				((struct isobusfs_fa_openf_res *)buf)->handle);
 		ret = -EINVAL;
 		goto fail;
 	}
@@ -2726,8 +2748,9 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 		break;
 	case TEST_CR_A_OPEN:
 	case TEST_CR_A_OPEN_OWN:
+	case TEST_CR_A_OPEN_WRITE:
 	case TEST_CR_B_OPEN:
-	case TEST_CR_B_OPEN_SHARED:
+	case TEST_CR_B_OPEN_A_PATH:
 	case TEST_CR_B_OPEN_THIRD:
 		if (len < (ssize_t)sizeof(struct isobusfs_fa_openf_res)) {
 			pr_err("client removal test failed: %s: short response",
@@ -2739,7 +2762,7 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 	case TEST_CR_B_READ:
 	case TEST_CR_B_READ_AGAIN:
 	case TEST_CR_B_READ_AFTER:
-	case TEST_CR_B_READ_SHARED:
+	case TEST_CR_B_READ_A_PATH:
 		if (len < (ssize_t)sizeof(*rf) ||
 		    le16toh(rf->count) != TEST_CR_READ_SIZE ||
 		    len < (ssize_t)(sizeof(*rf) + TEST_CR_READ_SIZE)) {
@@ -2779,38 +2802,59 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 			ret = -EINVAL;
 			goto fail;
 		}
-		ret = isobusfs_cli_test_cr_open(sock_a, ++tan, TEST_CR_A_PATH);
+		ret = isobusfs_cli_test_cr_open(sock_a, ++tan, TEST_CR_A_PATH,
+						ISOBUSFS_FA_OPEN_FILE_RO);
 		step = TEST_CR_A_OPEN;
 		break;
 	case TEST_CR_A_OPEN:
 		handle_a = ((struct isobusfs_fa_openf_res *)buf)->handle;
+		a_handles[a_handle_count++] = handle_a;
 		ret = isobusfs_cli_test_cr_open(sock_a, ++tan,
-						TEST_CR_A_OWN_PATH);
+						TEST_CR_A_OWN_PATH,
+						ISOBUSFS_FA_OPEN_FILE_RO);
 		step = TEST_CR_A_OPEN_OWN;
 		break;
 	case TEST_CR_A_OPEN_OWN:
+		a_handles[a_handle_count++] =
+			((struct isobusfs_fa_openf_res *)buf)->handle;
+		ret = isobusfs_cli_test_cr_open(sock_a, ++tan,
+						TEST_CR_WRITE_PATH,
+						ISOBUSFS_FA_OPEN_FILE_WR);
+		step = TEST_CR_A_OPEN_WRITE;
+		break;
+	case TEST_CR_A_OPEN_WRITE:
+		a_handles[a_handle_count++] =
+			((struct isobusfs_fa_openf_res *)buf)->handle;
 		ret = isobusfs_cli_test_cr_ccm(sock_b);
 		/* the TAN of A's last open, for another request */
 		if (!ret)
 			ret = isobusfs_cli_test_cr_open(sock_b, tan,
-							TEST_CR_PATH);
+							TEST_CR_PATH,
+							ISOBUSFS_FA_OPEN_FILE_RO);
 		step = TEST_CR_B_OPEN;
 		break;
 	case TEST_CR_B_OPEN:
 		handle_b = ((struct isobusfs_fa_openf_res *)buf)->handle;
 		b_open = true;
-		ret = isobusfs_cli_test_cr_open(sock_b, ++tan, TEST_CR_A_PATH);
-		step = TEST_CR_B_OPEN_SHARED;
+		ret = isobusfs_cli_test_cr_open(sock_b, ++tan, TEST_CR_A_PATH,
+						ISOBUSFS_FA_OPEN_FILE_RO);
+		step = TEST_CR_B_OPEN_A_PATH;
 		break;
-	case TEST_CR_B_OPEN_SHARED:
-		handle_shared = ((struct isobusfs_fa_openf_res *)buf)->handle;
-		shared_open = true;
-		if (handle_shared != handle_a) {
-			pr_err("client removal test failed: B got handle %u for %s, expected handle %u of A",
-			       handle_shared, TEST_CR_A_PATH, handle_a);
+	case TEST_CR_B_OPEN_A_PATH:
+		handle_b_on_a = ((struct isobusfs_fa_openf_res *)buf)->handle;
+		b_on_a_open = true;
+		if (handle_b_on_a == handle_a) {
+			pr_err("client removal test failed: B got handle %u of A for %s, expected its own",
+			       handle_b_on_a, TEST_CR_A_PATH);
 			ret = -EINVAL;
 			goto fail;
 		}
+		ret = isobusfs_cli_test_cr_open(sock_b, ++tan,
+						TEST_CR_WRITE_PATH,
+						ISOBUSFS_FA_OPEN_FILE_WR);
+		step = TEST_CR_B_OPEN_WRITE;
+		break;
+	case TEST_CR_B_OPEN_WRITE:
 		ret = isobusfs_cli_test_cr_read(sock_b, ++tan, handle_b);
 		step = TEST_CR_B_READ;
 		break;
@@ -2843,10 +2887,10 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 			ret = -EINVAL;
 			goto fail;
 		}
-		ret = isobusfs_cli_test_cr_read(sock_b, ++tan, handle_shared);
-		step = TEST_CR_B_READ_SHARED;
+		ret = isobusfs_cli_test_cr_read(sock_b, ++tan, handle_b_on_a);
+		step = TEST_CR_B_READ_A_PATH;
 		break;
-	case TEST_CR_B_READ_SHARED:
+	case TEST_CR_B_READ_A_PATH:
 		/* the file holds "hello" */
 		if (memcmp(rf->data, "hell", TEST_CR_READ_SIZE)) {
 			pr_err("client removal test failed: the read of A's file by B after A left did not return the start of %s",
@@ -2854,13 +2898,14 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 			ret = -EINVAL;
 			goto fail;
 		}
-		ret = isobusfs_cli_test_cr_close(sock_b, ++tan, handle_shared);
-		step = TEST_CR_B_CLOSE_SHARED;
+		ret = isobusfs_cli_test_cr_close(sock_b, ++tan, handle_b_on_a);
+		step = TEST_CR_B_CLOSE_A_PATH;
 		break;
-	case TEST_CR_B_CLOSE_SHARED:
-		shared_open = false;
+	case TEST_CR_B_CLOSE_A_PATH:
+		b_on_a_open = false;
 		ret = isobusfs_cli_test_cr_open(sock_b, ++tan,
-						TEST_CR_THIRD_PATH);
+						TEST_CR_THIRD_PATH,
+						ISOBUSFS_FA_OPEN_FILE_RO);
 		step = TEST_CR_B_OPEN_THIRD;
 		break;
 	case TEST_CR_B_OPEN_THIRD:
@@ -2868,7 +2913,7 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 		third_open = true;
 		/* the server takes the first free handle */
 		if (handle_third != handle_a) {
-			pr_err("client removal test failed: B got handle %u, expected handle %u of A, which the server should have dropped A from",
+			pr_err("client removal test failed: B got handle %u, expected handle %u of A, which the server should have closed",
 			       handle_third, handle_a);
 			ret = -EINVAL;
 			goto fail;
@@ -2930,16 +2975,18 @@ send_failed:
 	       strerror(-ret));
 fail:
 	/*
-	 * Give B's handles back without waiting for the responses; the
-	 * result is already the failure. A's handles and its use of \\vol1 go
-	 * when the server drops A, ISOBUSFS_CLIENT_TIMEOUT after A's last
-	 * message: this server ends a client's use of a volume on no
-	 * request, so a run started before that finds \\vol1 "In use".
+	 * Give the handles back without waiting for the responses; the
+	 * result is already the failure. A's use of \\vol1 goes when the
+	 * server drops A, ISOBUSFS_CLIENT_TIMEOUT after A's last message:
+	 * this server ends a client's use of a volume on no request, so a
+	 * run started before that finds \\vol1 "In use".
 	 */
+	while (a_handle_count)
+		isobusfs_cli_test_cr_close(sock_a, ++tan, a_handles[--a_handle_count]);
 	if (third_open)
 		isobusfs_cli_test_cr_close(sock_b, ++tan, handle_third);
-	if (shared_open)
-		isobusfs_cli_test_cr_close(sock_b, ++tan, handle_shared);
+	if (b_on_a_open)
+		isobusfs_cli_test_cr_close(sock_b, ++tan, handle_b_on_a);
 	if (b_open)
 		isobusfs_cli_test_cr_close(sock_b, ++tan, handle_b);
 done:
@@ -3589,6 +3636,340 @@ test_fail:
 	return ret;
 }
 
+enum isobusfs_cli_test_sh_op {
+	TEST_SH_OPEN,
+	TEST_SH_READ,
+	TEST_SH_SEEK,
+	TEST_SH_REWIND,
+	TEST_SH_CLOSE,
+};
+
+struct isobusfs_cli_test_sh_step {
+	enum isobusfs_cli_test_sh_op op;
+	/* the slot (index into handles[]) of the step, below TEST_SH_SLOTS */
+	unsigned int slot;
+	/* TEST_SH_OPEN: the file and flags */
+	const char *path;
+	uint8_t flags;
+	/* the error the response must have, or 0; a close has none */
+	uint8_t error_code;
+	/* TEST_SH_READ: bytes expected back, and the slot whose data they equal */
+	uint32_t length;
+	int same_as;
+};
+
+#define TEST_SH_PATH	"\\\\vol2\\sh_file"
+/* the same file, a hard link of isobusfs_create_test_dirs.sh */
+#define TEST_SH_LINK	"\\\\vol2\\sh_link"
+/* another file on the same volume */
+#define TEST_SH_OTHER	"\\\\vol2\\rw_file"
+#define TEST_SH_SLOTS	3
+#define TEST_SH_READ_SIZE	4
+/* TEST_SH_READ: no data to compare */
+#define TEST_SH_NO_CMP	(-1)
+
+#define TEST_SH_OPEN_STEP(_slot, _path, _flags, _error_code) \
+	{ .op = TEST_SH_OPEN, .slot = _slot, .path = _path, .flags = _flags, \
+	  .error_code = _error_code }
+#define TEST_SH_READ_STEP(_slot, _length, _same_as) \
+	{ .op = TEST_SH_READ, .slot = _slot, .length = _length, \
+	  .same_as = _same_as }
+#define TEST_SH_READ_DENIED_STEP(_slot) \
+	{ .op = TEST_SH_READ, .slot = _slot, \
+	  .error_code = ISOBUSFS_ERR_ACCESS_DENIED, .same_as = TEST_SH_NO_CMP }
+/* a seek by 0 from the current position, which must be refused */
+#define TEST_SH_SEEK_FAIL_STEP(_slot, _error_code) \
+	{ .op = TEST_SH_SEEK, .slot = _slot, .error_code = _error_code }
+/* a seek to the start, which must succeed */
+#define TEST_SH_REWIND_STEP(_slot) \
+	{ .op = TEST_SH_REWIND, .slot = _slot }
+#define TEST_SH_CLOSE_STEP(_slot) \
+	{ .op = TEST_SH_CLOSE, .slot = _slot }
+
+/*
+ * One file opened more than once: each Open File gets its own handle and
+ * its own file pointer, and a second write access is "Access denied" while
+ * the first is open (ISO/DIS 11783-13:2021 C.3.3.1, C.3.3.3), also by
+ * another name, and leaves the file as it was. A write-only open is a
+ * write access too, and it empties the file under the reader that still
+ * has it open (C.3.3.1 example 5). The failure messages count the steps
+ * from 1.
+ */
+static const struct isobusfs_cli_test_sh_step test_sh_steps[] = {
+	TEST_SH_OPEN_STEP(0, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_WR, 0),
+	TEST_SH_OPEN_STEP(1, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_RO, 0),
+	/* both pointers are at the start of the file */
+	TEST_SH_READ_STEP(1, TEST_SH_READ_SIZE, TEST_SH_NO_CMP),
+	TEST_SH_READ_STEP(0, TEST_SH_READ_SIZE, 1),
+	/* a write access to another file is no second write access */
+	TEST_SH_OPEN_STEP(2, TEST_SH_OTHER, ISOBUSFS_FA_OPEN_FILE_WR, 0),
+	TEST_SH_CLOSE_STEP(2),
+	TEST_SH_OPEN_STEP(2, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_WR,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	TEST_SH_OPEN_STEP(2, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_WO,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	TEST_SH_OPEN_STEP(2, TEST_SH_PATH,
+			  ISOBUSFS_FA_OPEN_FILE_WO | ISOBUSFS_FA_OPEN_APPEND,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	TEST_SH_OPEN_STEP(2, TEST_SH_LINK, ISOBUSFS_FA_OPEN_FILE_WO,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	/* the refused write-only opens did not empty the file */
+	TEST_SH_READ_STEP(1, TEST_SH_READ_SIZE, TEST_SH_NO_CMP),
+	TEST_SH_CLOSE_STEP(0),
+	TEST_SH_OPEN_STEP(2, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_WO, 0),
+	/* it has its own access mode: the reader can read, it cannot */
+	TEST_SH_READ_DENIED_STEP(2),
+	/* the write-only open is a write access as well */
+	TEST_SH_OPEN_STEP(0, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_WR,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	TEST_SH_OPEN_STEP(0, TEST_SH_LINK, ISOBUSFS_FA_OPEN_FILE_WO,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	TEST_SH_CLOSE_STEP(2),
+	/*
+	 * The reader is past the end of the emptied file: a seek and a read
+	 * both answer "File pointer at end of file". It can go back.
+	 */
+	TEST_SH_SEEK_FAIL_STEP(1, ISOBUSFS_ERR_END_OF_FILE),
+	TEST_SH_READ_STEP(1, 0, TEST_SH_NO_CMP),
+	TEST_SH_REWIND_STEP(1),
+	/*
+	 * An open for appending is a write access as well. The writer has a
+	 * handle above that of a reader, then it is the only one left.
+	 */
+	TEST_SH_OPEN_STEP(2, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_RO, 0),
+	TEST_SH_OPEN_STEP(0, TEST_SH_PATH,
+			  ISOBUSFS_FA_OPEN_FILE_WO | ISOBUSFS_FA_OPEN_APPEND, 0),
+	TEST_SH_CLOSE_STEP(1),
+	TEST_SH_OPEN_STEP(1, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_WR,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	TEST_SH_CLOSE_STEP(2),
+	TEST_SH_OPEN_STEP(1, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_WR,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	TEST_SH_CLOSE_STEP(0),
+	TEST_SH_OPEN_STEP(0, TEST_SH_PATH,
+			  ISOBUSFS_FA_OPEN_FILE_WR | ISOBUSFS_FA_OPEN_APPEND, 0),
+	TEST_SH_OPEN_STEP(1, TEST_SH_PATH, ISOBUSFS_FA_OPEN_FILE_WR,
+			  ISOBUSFS_ERR_ACCESS_DENIED),
+	/* reading with the append flag is no write access */
+	TEST_SH_OPEN_STEP(1, TEST_SH_PATH,
+			  ISOBUSFS_FA_OPEN_FILE_RO | ISOBUSFS_FA_OPEN_APPEND, 0),
+	TEST_SH_CLOSE_STEP(1),
+	TEST_SH_CLOSE_STEP(0),
+};
+
+static int isobusfs_cli_test_sh_send(struct isobusfs_priv *priv,
+				     unsigned int idx, const uint8_t *handles)
+{
+	const struct isobusfs_cli_test_sh_step *st = &test_sh_steps[idx];
+
+	switch (st->op) {
+	case TEST_SH_OPEN:
+		return isobusfs_cli_fa_of_req(priv, st->path, strlen(st->path),
+					      st->flags);
+	case TEST_SH_READ:
+		return isobusfs_cli_fa_rf_req(priv, handles[st->slot],
+					      TEST_SH_READ_SIZE);
+	case TEST_SH_SEEK:
+		return isobusfs_cli_fa_sf_req(priv, handles[st->slot],
+					      ISOBUSFS_FA_SEEK_CUR, 0);
+	case TEST_SH_REWIND:
+		return isobusfs_cli_fa_sf_req(priv, handles[st->slot],
+					      ISOBUSFS_FA_SEEK_SET, 0);
+	case TEST_SH_CLOSE:
+		return isobusfs_cli_fa_cf_req(priv, handles[st->slot]);
+	}
+
+	return -EINVAL;
+}
+
+static int isobusfs_cli_test_sh(struct isobusfs_priv *priv, bool *complete)
+{
+	static uint8_t data[TEST_SH_SLOTS][TEST_SH_READ_SIZE];
+	static uint8_t handles[TEST_SH_SLOTS];
+	static bool is_open[TEST_SH_SLOTS];
+	static unsigned int idx, cleanup;
+	static int result;
+	const struct isobusfs_cli_test_sh_step *st;
+	struct timespec current_time;
+	unsigned int i;
+	int ret;
+
+	clock_gettime(CLOCK_MONOTONIC, &current_time);
+	st = idx < ARRAY_SIZE(test_sh_steps) ? &test_sh_steps[idx] : NULL;
+
+	switch (priv->state) {
+	case ISOBUSFS_CLI_STATE_SELFTEST:
+		memset(is_open, 0, sizeof(is_open));
+		idx = 0;
+		cleanup = 0;
+		result = 0;
+		goto send;
+	case ISOBUSFS_CLI_STATE_WAIT_OF_RESP:
+	case ISOBUSFS_CLI_STATE_WAIT_CF_RESP:
+	case ISOBUSFS_CLI_STATE_WAIT_RF_RESP:
+	case ISOBUSFS_CLI_STATE_WAIT_SF_RESP:
+		if (current_time.tv_sec - test_start_time.tv_sec >= 5) {
+			result = -ETIMEDOUT;
+			goto fail;
+		}
+		return 0;
+	case ISOBUSFS_CLI_STATE_OF_DONE:
+		if (result)
+			goto fail;
+
+		if (st->op != TEST_SH_OPEN) {
+			pr_err("shared file test failed: step %u: unexpected Open File Response",
+			       idx + 1);
+			result = -EINVAL;
+			goto fail;
+		}
+
+		if (st->error_code) {
+			pr_err("shared file test failed: step %u: open of %s with flags 0x%02x succeeded, expected error code %d",
+			       idx + 1, st->path, st->flags, st->error_code);
+			result = -EINVAL;
+			/*
+			 * The server should have refused: keep the handle,
+			 * so that the cleanup closes it.
+			 */
+			handles[st->slot] = priv->handle;
+			is_open[st->slot] = true;
+			goto fail;
+		}
+
+		for (i = 0; i < TEST_SH_SLOTS; i++) {
+			if (is_open[i] && handles[i] == priv->handle) {
+				pr_err("shared file test failed: step %u: handle %u is already open",
+				       idx + 1, priv->handle);
+				result = -EINVAL;
+				goto fail;
+			}
+		}
+
+		handles[st->slot] = priv->handle;
+		is_open[st->slot] = true;
+		break;
+	case ISOBUSFS_CLI_STATE_OF_FAIL:
+		if (result)
+			goto fail;
+
+		if (st->op != TEST_SH_OPEN || !st->error_code ||
+		    priv->error_code != st->error_code) {
+			pr_err("shared file test failed: step %u: open of %s with flags 0x%02x: error code %d, expected %d",
+			       idx + 1, st->path, st->flags, priv->error_code,
+			       st->error_code);
+			result = -EINVAL;
+			goto fail;
+		}
+		break;
+	case ISOBUSFS_CLI_STATE_RF_DONE:
+		if (!result && priv->read_data_len == TEST_SH_READ_SIZE)
+			memcpy(data[st->slot], priv->read_data,
+			       TEST_SH_READ_SIZE);
+		free(priv->read_data);
+		priv->read_data = NULL;
+		if (result)
+			goto fail;
+
+		if (st->error_code) {
+			pr_err("shared file test failed: step %u: read succeeded, expected error code %d",
+			       idx + 1, st->error_code);
+			result = -EINVAL;
+			goto fail;
+		}
+
+		if (priv->read_data_len != st->length ||
+		    priv->error_code != (st->length ? ISOBUSFS_ERR_SUCCESS :
+						      ISOBUSFS_ERR_END_OF_FILE)) {
+			pr_err("shared file test failed: step %u: read %zu bytes, error code %d, expected %u bytes",
+			       idx + 1, priv->read_data_len, priv->error_code,
+			       st->length);
+			result = -EINVAL;
+			goto fail;
+		}
+
+		if (st->same_as != TEST_SH_NO_CMP &&
+		    memcmp(data[st->slot], data[st->same_as],
+			   TEST_SH_READ_SIZE)) {
+			pr_err("shared file test failed: step %u: handles %u and %u read different data at the start of the file",
+			       idx + 1, handles[st->slot], handles[st->same_as]);
+			result = -EINVAL;
+			goto fail;
+		}
+		break;
+	case ISOBUSFS_CLI_STATE_CF_DONE:
+		if (result)
+			goto fail;
+
+		is_open[st->slot] = false;
+		break;
+	case ISOBUSFS_CLI_STATE_SF_DONE:
+		if (result)
+			goto fail;
+
+		if (st->op != TEST_SH_REWIND || priv->read_offset) {
+			pr_err("shared file test failed: step %u: seek succeeded, position %u, expected %s",
+			       idx + 1, priv->read_offset,
+			       st->op == TEST_SH_REWIND ? "position 0" :
+							  "an error");
+			result = -EINVAL;
+			goto fail;
+		}
+		break;
+	case ISOBUSFS_CLI_STATE_RF_FAIL:
+	case ISOBUSFS_CLI_STATE_SF_FAIL:
+		if (!result && st->error_code &&
+		    priv->error_code == st->error_code)
+			break;
+		/* fall through */
+	case ISOBUSFS_CLI_STATE_CF_FAIL:
+		if (!result) {
+			pr_err("shared file test failed: step %u: error code %d",
+			       idx + 1, priv->error_code);
+			result = -EINVAL;
+		}
+		goto fail;
+	default:
+		pr_err("%s:%i: unknown state: %d", __func__, __LINE__,
+		       priv->state);
+		result = -EINVAL;
+		goto fail;
+	}
+
+	idx++;
+	if (idx == ARRAY_SIZE(test_sh_steps)) {
+		*complete = true;
+		return 0;
+	}
+
+send:
+	test_start_time = current_time;
+	ret = isobusfs_cli_test_sh_send(priv, idx, handles);
+	if (ret) {
+		result = ret;
+		goto fail;
+	}
+
+	return 0;
+
+fail:
+	/* close the handles that are still open, one per response */
+	for (; cleanup < TEST_SH_SLOTS; cleanup++) {
+		if (!is_open[cleanup])
+			continue;
+
+		is_open[cleanup] = false;
+		test_start_time = current_time;
+		if (!isobusfs_cli_fa_cf_req(priv, handles[cleanup])) {
+			cleanup++;
+			return 0;
+		}
+	}
+
+	*complete = true;
+	return result;
+}
+
 struct isobusfs_cli_test_case test_cases[] = {
 	{ isobusfs_cli_test_connect, "Server connection" },
 	{ isobusfs_cli_test_property_req, "Server property request" },
@@ -3605,6 +3986,7 @@ struct isobusfs_cli_test_case test_cases[] = {
 	{ isobusfs_cli_test_ch, "Closed handle" },
 	{ isobusfs_cli_test_ow, "Open for writing" },
 	{ isobusfs_cli_test_ap, "Append pointer" },
+	{ isobusfs_cli_test_sh, "Shared file" },
 	{ isobusfs_cli_test_hl, "Handle limit" },
 };
 

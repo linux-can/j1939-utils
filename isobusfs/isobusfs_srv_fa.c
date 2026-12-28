@@ -16,25 +16,23 @@
 #include "isobusfs_cmn_fa.h"
 
 /*
- * A file that is open through two volumes that share a directory has a
- * handle for each volume, so that each handle keeps its own volume.
+ * Whether a handle has the file of @st open for write access. The device
+ * and inode find it also under another name: a link, another case on a
+ * file system that ignores case, or another volume.
  */
-static struct isobusfs_srv_handles *
-isobusfs_srv_walk_handles(struct isobusfs_srv_priv *priv, const char *path,
-			  const struct isobusfs_srv_volume *volume)
+static bool isobusfs_srv_is_open_for_write(struct isobusfs_srv_priv *priv,
+					   const struct stat *st)
 {
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(priv->handles); i++) {
-		if (priv->handles[i].path == NULL)
-			continue;
-
-		if (!strcmp(priv->handles[i].path, path) &&
-		    priv->handles[i].volume == volume)
-			return &priv->handles[i];
+		if (priv->handles[i].path && priv->handles[i].write_access &&
+		    priv->handles[i].dev == st->st_dev &&
+		    priv->handles[i].ino == st->st_ino)
+			return true;
 	}
 
-	return NULL;
+	return false;
 }
 
 static int isobusfs_srv_add_file(struct isobusfs_srv_priv *priv,
@@ -83,35 +81,10 @@ static int isobusfs_srv_add_client_to_file(struct isobusfs_srv_handles *file,
 
 	/*
 	 * Not reached: a handle has a slot for each of the
-	 * ISOBUSFS_SRV_MAX_CLIENTS clients. Answer it as a full table.
+	 * ISOBUSFS_SRV_MAX_CLIENTS clients.
 	 */
 	pr_err("%s: can't add client to file", __func__);
 	return -EMFILE;
-}
-
-/* @file is the handle to reuse, or NULL for a new one */
-static int isobusfs_srv_request_file(struct isobusfs_srv_priv *priv,
-				     struct isobusfs_srv_client *client,
-				     struct isobusfs_srv_handles *file,
-				     const char *path, int fd, DIR *dir)
-{
-	int handle, ret;
-
-	if (!file) {
-		handle = isobusfs_srv_add_file(priv, path, fd, dir);
-		if (handle < 0)
-			return handle;
-
-		file = &priv->handles[handle];
-	} else {
-		handle = file - priv->handles;
-	}
-
-	ret = isobusfs_srv_add_client_to_file(file, client);
-	if (ret < 0)
-		return ret;
-
-	return handle;
 }
 
 static struct isobusfs_srv_handles *
@@ -557,13 +530,12 @@ static int isobusfs_srv_fa_open_directory(struct isobusfs_srv_priv *priv,
 static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 				     struct isobusfs_srv_client *client,
 				     const char *path, size_t path_len,
-				     const struct isobusfs_srv_volume *volume,
 				     uint8_t flags, uint8_t *handle)
 {
 	char linux_path[ISOBUSFS_SRV_MAX_PATH_LEN];
-	struct isobusfs_srv_handles *hdl;
 	struct stat file_stat;
 	bool truncate_file = false;
+	bool write_access;
 	int open_flags = 0;
 	int file_index;
 	int ret, fd;
@@ -598,72 +570,77 @@ static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 	if (flags & ISOBUSFS_FA_OPEN_APPEND)
 		open_flags |= O_APPEND;
 
-	/* Check if the file is already opened */
-	hdl = isobusfs_srv_walk_handles(priv, linux_path, volume);
-	if (hdl) {
-		pr_warn("Handle: %s is already opened by client: %x\n",
-			linux_path, client->addr);
-		fd = hdl->fd;
-	} else {
-		/* Open the file if not already opened */
-		fd = open(linux_path, open_flags);
-		if (fd < 0) {
-			switch (errno) {
-			case EACCES:
-			case EROFS:
-				return ISOBUSFS_ERR_ACCESS_DENIED;
-			case EINVAL:
-			case EISDIR:
-				return ISOBUSFS_ERR_INVALID_ACCESS;
-			case EMFILE:
-			case ENFILE:
-				return ISOBUSFS_ERR_TOO_MANY_FILES_OPEN;
-			case ENOENT:
-				return ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND;
-			case ENOMEM:
-				return ISOBUSFS_ERR_OUT_OF_MEM;
-			default:
-				return ISOBUSFS_ERR_OTHER;
-			}
-		}
-		/* Check if the opened path is a regular file */
-		if (fstat(fd, &file_stat) < 0) {
-			close(fd);
-			return ISOBUSFS_ERR_OTHER;
-		}
+	write_access = (flags & ISOBUSFS_FA_OPEN_MASK) !=
+		       ISOBUSFS_FA_OPEN_FILE_RO;
 
-		if (!S_ISREG(file_stat.st_mode)) {
-			close(fd);
-			/* Invalid access (not a regular file) */
+	/*
+	 * Each Open File gets its own file descriptor, so its own file
+	 * pointer and access mode, also on a file that is already open.
+	 */
+	fd = open(linux_path, open_flags);
+	if (fd < 0) {
+		switch (errno) {
+		case EACCES:
+		case EROFS:
+			return ISOBUSFS_ERR_ACCESS_DENIED;
+		case EINVAL:
+		case EISDIR:
 			return ISOBUSFS_ERR_INVALID_ACCESS;
-		}
-
-		/*
-		 * B.14: append puts the file pointer at the end of the file,
-		 * also for reading. O_APPEND only moves it for a write.
-		 */
-		if ((flags & ISOBUSFS_FA_OPEN_APPEND) &&
-		    lseek(fd, 0, SEEK_END) < 0) {
-			close(fd);
+		case EMFILE:
+		case ENFILE:
+			return ISOBUSFS_ERR_TOO_MANY_FILES_OPEN;
+		case ENOENT:
+			return ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND;
+		case ENOMEM:
+			return ISOBUSFS_ERR_OUT_OF_MEM;
+		default:
 			return ISOBUSFS_ERR_OTHER;
 		}
 	}
+	/* Check if the opened path is a regular file */
+	if (fstat(fd, &file_stat) < 0) {
+		close(fd);
+		return ISOBUSFS_ERR_OTHER;
+	}
 
-	/* Request the file, which also handles refcount and client list 
-	 * updates
+	if (!S_ISREG(file_stat.st_mode)) {
+		close(fd);
+		/* Invalid access (not a regular file) */
+		return ISOBUSFS_ERR_INVALID_ACCESS;
+	}
+
+	/*
+	 * C.3.3.3: a second write access to a file is "Access denied".
+	 * open() does not truncate; that comes last.
 	 */
-	file_index = isobusfs_srv_request_file(priv, client, hdl, linux_path,
-					       fd, NULL);
+	if (write_access && isobusfs_srv_is_open_for_write(priv, &file_stat)) {
+		close(fd);
+		return ISOBUSFS_ERR_ACCESS_DENIED;
+	}
+
+	/*
+	 * B.14: append puts the file pointer at the end of the file, also
+	 * for reading. O_APPEND only moves it for a write.
+	 */
+	if ((flags & ISOBUSFS_FA_OPEN_APPEND) && lseek(fd, 0, SEEK_END) < 0) {
+		close(fd);
+		return ISOBUSFS_ERR_OTHER;
+	}
+
+	file_index = isobusfs_srv_add_file(priv, linux_path, fd, NULL);
 	if (file_index < 0) {
 		close(fd);
 		return file_index;
 	}
 
-	/*
-	 * Only now, so that a refused open leaves the file as it was. A file
-	 * that is already open keeps its content and its open mode.
-	 */
-	if (truncate_file && !hdl && ftruncate(fd, 0) < 0) {
+	/* cannot fail: all client slots of a new handle are free */
+	isobusfs_srv_add_client_to_file(&priv->handles[file_index], client);
+	priv->handles[file_index].write_access = write_access;
+	priv->handles[file_index].dev = file_stat.st_dev;
+	priv->handles[file_index].ino = file_stat.st_ino;
+
+	/* Only now, so that a refused open leaves the file as it was */
+	if (truncate_file && ftruncate(fd, 0) < 0) {
 		ret = -errno;
 		isobusfs_srv_release_handle(priv, client, file_index);
 		return linux_error_to_isobusfs_error(ret);
@@ -803,8 +780,8 @@ static int isobusfs_srv_fa_open_file_req(struct isobusfs_srv_priv *priv,
 			free(pattern);
 	} else {
 		ret = isobusfs_srv_fa_open_file(priv, client, abs_path,
-						abs_path_len, volume,
-						req->flags, &handle);
+						abs_path_len, req->flags,
+						&handle);
 		if (ret < 0)
 			ret = linux_error_to_isobusfs_error(ret);
 		error_code = ret;
