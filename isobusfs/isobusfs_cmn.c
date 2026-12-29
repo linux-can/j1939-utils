@@ -54,6 +54,65 @@ void isobusfs_print_log_buffer(void)
 	printf("\n---- Log Buffer End ----\n");
 }
 
+/* Length of the valid UTF-8 character at str, 1 for any other byte */
+static size_t isobusfs_utf8_char_len(const char *str)
+{
+	const unsigned char *s = (const unsigned char *)str;
+	size_t len, i;
+
+	if (s[0] >= 0xc2 && s[0] <= 0xdf)
+		len = 2;
+	else if (s[0] >= 0xe0 && s[0] <= 0xef)
+		len = 3;
+	else if (s[0] >= 0xf0 && s[0] <= 0xf4)
+		len = 4;
+	else
+		return 1;
+
+	for (i = 1; i < len; i++) {
+		if ((s[i] & 0xc0) != 0x80)
+			return 1;
+	}
+
+	/* not valid: longer than needed, surrogates, above U+10FFFF */
+	if ((s[0] == 0xe0 && s[1] < 0xa0) || (s[0] == 0xed && s[1] > 0x9f) ||
+	    (s[0] == 0xf0 && s[1] < 0x90) || (s[0] == 0xf4 && s[1] > 0x8f))
+		return 1;
+
+	return len;
+}
+
+/*
+ * Replace control characters. Messages contain names received from the bus,
+ * which must not reach the terminal as escape sequences or fake a new log
+ * line. One line break at the end is kept, it belongs to the message.
+ */
+static void isobusfs_log_sanitize(char *str)
+{
+	size_t len = strlen(str);
+	size_t char_len;
+	size_t i;
+
+	if (len && str[len - 1] == '\n')
+		len--;
+
+	for (i = 0; i < len; i += char_len) {
+		unsigned char c = str[i];
+
+		char_len = isobusfs_utf8_char_len(&str[i]);
+
+		if (char_len == 1) {
+			/* ASCII control characters and single C1 bytes */
+			if ((c < 0x20 && c != '\t') || (c >= 0x7f && c <= 0x9f))
+				str[i] = '?';
+		} else if (c == 0xc2 && (str[i + 1] & 0xe0) == 0x80) {
+			/* U+0080 to U+009F, C1 control characters in UTF-8 */
+			str[i] = '?';
+			str[i + 1] = '?';
+		}
+	}
+}
+
 void isobusfs_log(log_level_t level, const char *fmt, ...)
 {
 	char complete_log_entry[LOG_ENTRY_MAX_SIZE];
@@ -99,9 +158,12 @@ void isobusfs_log(log_level_t level, const char *fmt, ...)
 	va_start(args, fmt);
 	vsnprintf(log_entry, sizeof(log_entry), fmt, args);
 	va_end(args);
+	isobusfs_log_sanitize(log_entry);
 
 	snprintf(complete_log_entry, sizeof(complete_log_entry),
 		 "[%.40s] [%.10s]: %.150s", time_buffer, level_str, log_entry);
+	/* the limit of 150 bytes can cut a UTF-8 character */
+	isobusfs_log_sanitize(complete_log_entry);
 
 	if (interactive_mode) {
 		add_log_to_buffer(complete_log_entry);
