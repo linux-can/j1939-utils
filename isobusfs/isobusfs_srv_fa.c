@@ -631,7 +631,7 @@ static int isobusfs_srv_fa_open_file_req(struct isobusfs_srv_priv *priv,
 	uint8_t access_type;
 	size_t abs_path_len;
 	uint8_t handle = 0;
-	char *abs_path;
+	char *abs_path = NULL;
 	int ret = 0;
 
 	client = isobusfs_srv_get_client_by_msg(priv, msg);
@@ -741,6 +741,7 @@ send_response:
 	pr_debug("> tx: Open File Response. Error code: %d (%s).", error_code,
 		 isobusfs_error_to_str(error_code));
 err:
+	free(abs_path);
 
 	return ret;
 }
