@@ -170,6 +170,8 @@ void isobusfs_srv_remove_timeouted_clients(struct isobusfs_srv_priv *priv);
 void isobusfs_srv_init_clients(struct isobusfs_srv_priv *priv);
 struct isobusfs_srv_client *isobusfs_srv_get_client(
 		struct isobusfs_srv_priv *priv, uint8_t addr);
+struct isobusfs_srv_client *isobusfs_srv_get_client_of_name(
+		struct isobusfs_srv_priv *priv, uint8_t addr, uint64_t name);
 struct isobusfs_srv_client *isobusfs_srv_get_client_by_msg(
 		struct isobusfs_srv_priv *priv, struct isobusfs_msg *msg);
 

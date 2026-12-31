@@ -153,14 +153,17 @@ static int isobusfs_srv_rx_fs(struct isobusfs_srv_priv *priv,
 		return 0;
 	}
 
-	client = isobusfs_srv_get_client(priv, addr);
+	client = isobusfs_srv_get_client_of_name(priv, addr,
+					msg->peername.can_addr.j1939.name);
 	if (!client) {
 		pr_warn("%s: client not found", __func__);
 		return -EINVAL;
 	}
 
 	msg->sock = client->sock;
-	client->name = msg->peername.can_addr.j1939.name;
+	/* keep a known NAME, see isobusfs_srv_get_client_of_name() */
+	if (msg->peername.can_addr.j1939.name != J1939_NO_NAME)
+		client->name = msg->peername.can_addr.j1939.name;
 
 	/* all requests but those of connection management carry a TAN */
 	if (cg != ISOBUSFS_CG_CONNECTION_MANAGMENT && msg->len >= 2) {

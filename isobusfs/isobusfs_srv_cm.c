@@ -322,6 +322,31 @@ struct isobusfs_srv_client *isobusfs_srv_get_client(
 	return client;
 }
 
+/*
+ * Get the client at @addr, and start a new session for it if the request
+ * comes with another NAME than the client had: an address claim gave the
+ * address to another device, which gets nothing of the old session, no
+ * handles, no current directory and no kept response. Without both NAMEs
+ * known, J1939_NO_NAME, no new session starts: a sender without an address
+ * claim, or one whose claim the stack of the server has not seen, cannot be
+ * told from the device before it.
+ */
+struct isobusfs_srv_client *isobusfs_srv_get_client_of_name(
+		struct isobusfs_srv_priv *priv, uint8_t addr, uint64_t name)
+{
+	struct isobusfs_srv_client *client;
+
+	client = isobusfs_srv_find_client(priv, addr);
+	if (client && client->name != J1939_NO_NAME &&
+	    name != J1939_NO_NAME && client->name != name) {
+		pr_info("client 0x%02x: another NAME, starting a new session",
+			addr);
+		isobusfs_srv_remove_client(priv, client);
+	}
+
+	return isobusfs_srv_get_client(priv, addr);
+}
+
 struct isobusfs_srv_client *isobusfs_srv_get_client_by_msg(
 		struct isobusfs_srv_priv *priv, struct isobusfs_msg *msg)
 {
