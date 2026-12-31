@@ -556,6 +556,31 @@ free_volume_info:
 	return ret;
 }
 
+/*
+ * Resolve the path of @volume with realpath(), so that
+ * isobusfs_srv_fa_mfs_denied() finds a nested volume however its path is
+ * written; it checks the path as given too. The resolved path stays, also
+ * when a removable medium is changed: give its mount point, not a symlink
+ * that is moved to the next medium.
+ */
+int isobusfs_srv_resolve_volume(struct isobusfs_srv_volume *volume)
+{
+	char *real;
+
+	real = realpath(volume->path, NULL);
+	if (!real)
+		return -errno;
+
+	if (strcmp(real, volume->path))
+		volume->given_path = volume->path;
+	else
+		free(volume->path);
+	volume->path = real;
+	volume->resolved = true;
+
+	return 0;
+}
+
 static void isobusfs_srv_print_help(void)
 {
 
@@ -793,6 +818,16 @@ static int isobusfs_srv_parse_args(struct isobusfs_srv_priv *priv, int argc,
 			 */
 			if (!priv->volumes[i].removable)
 				return ret;
+
+			/* isobusfs_srv_fa_mfs_denied() resolves it later */
+			continue;
+		}
+
+		ret = isobusfs_srv_resolve_volume(&priv->volumes[i]);
+		if (ret < 0) {
+			pr_err("Error: can't resolve path %s, error %i (%s)",
+			       priv->volumes[i].path, ret, strerror(-ret));
+			return ret;
 		}
 	}
 

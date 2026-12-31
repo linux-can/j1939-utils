@@ -361,17 +361,45 @@ static const char *isobusfs_srv_fa_below_root(const char *path,
 	return path;
 }
 
+static const char *
+isobusfs_srv_fa_given_path(const struct isobusfs_srv_volume *volume)
+{
+	return volume->given_path ? volume->given_path : volume->path;
+}
+
+/* is the directory of another manufacturer at @root on the way to @path? */
+static bool isobusfs_srv_fa_mfs_other(const char *path, const char *root,
+				      unsigned int own)
+{
+	const char *rest = isobusfs_srv_fa_below_root(path, root);
+	int code;
+
+	if (!rest)
+		return false;
+
+	code = isobusfs_srv_fa_mfs_code(rest, '/');
+
+	return code >= 0 && (unsigned int)code != own;
+}
+
 /*
  * ISO/DIS 11783-13:2021 5.5: a client gets no access to the
  * manufacturer-specific directory of another manufacturer code. That
- * directory is at the root of a volume; a directory of that name deeper
- * down is a plain directory. A volume can lie inside another one, so check
- * the path below the root of each volume that holds it. The Linux paths
- * are compared as given with --volume, a run of '/' as one: a symlink or a
- * bind mount, which only the operator can set up, is not seen. Nor is
- * another spelling: on a file system that ignores case or drops trailing
- * dots, such as vfat, a client can spell the directory of a nested volume
- * another way, so do not nest volumes there.
+ * directory is at the root of a volume; a directory of that name deeper down
+ * is a plain directory. A volume can lie inside another one, so check the
+ * path below the root of each volume that holds it. The Linux path of the
+ * request, built with the volume path as resolved with realpath() and as
+ * given with --volume, is compared with both spellings of each volume path,
+ * a run of '/' as one. A removable volume that was not there at the start is
+ * resolved here; while that fails, its path does not exist, so no path
+ * through another volume reaches a file on it. The path of the request is not
+ * resolved itself: realpath() fails for a file that does not exist yet or a
+ * missing directory, which must be denied too. So a symlink or a bind mount
+ * inside a volume that no spelling of a volume path names, which only the
+ * operator can set up, is not seen. Nor is another spelling by the client: on
+ * a file system that ignores case or drops trailing dots, such as vfat, a
+ * client can spell the directory of a nested volume another way, so do not
+ * nest volumes there.
  */
 bool isobusfs_srv_fa_mfs_denied(struct isobusfs_srv_priv *priv,
 				const struct isobusfs_srv_client *client,
@@ -379,23 +407,40 @@ bool isobusfs_srv_fa_mfs_denied(struct isobusfs_srv_priv *priv,
 {
 	unsigned int own = isobusfs_srv_client_mfr_code(client);
 	char linux_path[ISOBUSFS_SRV_MAX_PATH_LEN];
-	const char *rest;
-	int code, i;
+	char given[ISOBUSFS_SRV_MAX_PATH_LEN];
+	struct isobusfs_srv_volume *volume;
+	size_t prefix_len;
+	int i;
+
+	for (i = 0; i < priv->volume_count; i++)
+		if (!priv->volumes[i].resolved)
+			isobusfs_srv_resolve_volume(&priv->volumes[i]);
 
 	/* an unknown volume or a bad path is left to the open */
-	if (!isobusfs_srv_find_volume(priv, abs_path, strlen(abs_path)) ||
+	volume = isobusfs_srv_find_volume(priv, abs_path, strlen(abs_path));
+	if (!volume ||
 	    isobusfs_path_to_linux_path(priv, abs_path, strlen(abs_path),
 					linux_path, sizeof(linux_path)) < 0)
 		return false;
 
-	for (i = 0; i < priv->volume_count; i++) {
-		rest = isobusfs_srv_fa_below_root(linux_path,
-						  priv->volumes[i].path);
-		if (!rest)
-			continue;
+	/* the same path below the volume path as given; deny one too long */
+	prefix_len = strlen(volume->path);
+	if (prefix_len > strlen(linux_path))
+		prefix_len = strlen(linux_path);
+	if (snprintf(given, sizeof(given), "%s%s",
+		     isobusfs_srv_fa_given_path(volume),
+		     linux_path + prefix_len) >= (int)sizeof(given))
+		return true;
 
-		code = isobusfs_srv_fa_mfs_code(rest, '/');
-		if (code >= 0 && (unsigned int)code != own)
+	for (i = 0; i < priv->volume_count; i++) {
+		const struct isobusfs_srv_volume *vol = &priv->volumes[i];
+		const char *real = vol->path;
+		const char *as_given = isobusfs_srv_fa_given_path(vol);
+
+		if (isobusfs_srv_fa_mfs_other(linux_path, real, own) ||
+		    isobusfs_srv_fa_mfs_other(linux_path, as_given, own) ||
+		    isobusfs_srv_fa_mfs_other(given, real, own) ||
+		    isobusfs_srv_fa_mfs_other(given, as_given, own))
 			return true;
 	}
 

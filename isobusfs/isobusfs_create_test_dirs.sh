@@ -11,11 +11,7 @@
 #	-v vol2:<this directory>/vol2 -d vol1
 #   isobusfs-cli -i vcan0 -a 90 -r 80, then the command "selftest"
 #
-# With two volumes, the server needs the default volume -d. Write the two
-# volume paths without a trailing "/", or the server sees two different
-# paths and selftest 10 cannot catch a shared handle. A second run with
-# both paths ending in "/" checks that a trailing "/" does not open the
-# manufacturer-specific directories of selftest 6.
+# With two volumes, the server needs the default volume -d.
 #
 # A client without a NAME has manufacturer code 0. To check that "~"
 # follows the NAME of the client, build the volume with code 1234 and run

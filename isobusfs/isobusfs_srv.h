@@ -82,6 +82,10 @@ isobusfs_srv_client_mfr_code(const struct isobusfs_srv_client *client)
 struct isobusfs_srv_volume {
 	char *name;
 	char *path;
+	/* the path as given with --volume, if realpath() changed it */
+	char *given_path;
+	/* path went through realpath(); stays set when the medium is removed */
+	bool resolved;
 	bool removable;
 	bool writeable;
 	int refcount;
@@ -153,6 +157,7 @@ int isobusfs_srv_send_error(struct isobusfs_srv_priv *priv,
 int isobusfs_srv_sendto(struct isobusfs_srv_priv *priv,
 			struct isobusfs_msg *msg, const void *buf,
 			size_t buf_size);
+int isobusfs_srv_resolve_volume(struct isobusfs_srv_volume *volume);
 
 /* isobusfs_srv_cm_fss.c */
 void isobusfs_srv_fss_init(struct isobusfs_srv_priv *priv);
