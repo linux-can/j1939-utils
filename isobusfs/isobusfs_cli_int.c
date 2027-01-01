@@ -540,8 +540,10 @@ isobusfs_cli_ls_handle_open_dir_sent(struct isobusfs_priv *priv,
 							 ISOBUSFS_FA_SEEK_SET,
 							 ctx->offset,
 							 cb, ctx);
-	if (ret)
+	if (ret) {
 		pr_int("Failed to send seek file request: %i\n", ret);
+		goto error;
+	}
 
 	ctx->state = ISOBUSFS_CLI_LS_STATE_SEEK_DIR_SENT;
 
@@ -828,8 +830,10 @@ isobusfs_cli_ls_handle_read_dir_sent(struct isobusfs_priv *priv,
 							 ctx->handle, 0,
 							 ctx->offset,
 							 cb, ctx);
-	if (ret)
+	if (ret) {
 		pr_int("Failed to send seek file request: %i\n", ret);
+		goto error;
+	}
 
 	ctx->state = ISOBUSFS_CLI_LS_STATE_SEEK_DIR_SENT;
 
