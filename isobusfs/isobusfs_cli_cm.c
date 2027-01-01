@@ -82,10 +82,11 @@ void isobusfs_cli_ccm_init(struct isobusfs_priv *priv)
 }
 
 /**
- * isobusfs_cli_ccm_send - send periodic file server status messages
+ * isobusfs_cli_ccm_send - send periodic Client Connection Maintenance messages
  * @priv: pointer to the isobusfs_priv structure
  *
- * Returns 0 on success, -1 on errors.
+ * Returns 0 if the message was sent, is not due yet or will be retried at the
+ * next interval, a negative error code otherwise.
  */
 int isobusfs_cli_ccm_send(struct isobusfs_priv *priv)
 {
@@ -109,15 +110,17 @@ int isobusfs_cli_ccm_send(struct isobusfs_priv *priv)
 	if (priv->stats.tskey_sch != priv->stats.tskey_ack)
 		pr_warn("previous message was not acked");
 
-	/* send periodic file servers status messages. */
+	/* send the periodic maintenance message */
 	ret = isobusfs_send(priv->sock_ccm, &priv->ccm, sizeof(priv->ccm),
 			    &priv->tx_buf_log);
 	if (ret < 0) {
-		pr_err("sendto() failed: %d (%s)", ret, strerror(ret));
-		return ret;
+		pr_warn("Failed to send CCM, error code: %d (%s)",
+			ret, strerror(-ret));
+		if (!isobusfs_send_error_is_temporary(ret))
+			return ret;
+	} else {
+		pr_debug("> tx: ccm version: %d", priv->ccm.version);
 	}
-
-	pr_debug("> tx: ccm version: %d", priv->ccm.version);
 
 	priv->cmn.next_send_time = priv->cmn.last_time;
 	timespec_add_ms(&priv->cmn.next_send_time, 2000);

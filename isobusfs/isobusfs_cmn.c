@@ -532,6 +532,28 @@ int isobusfs_sendto(int sock, const void *data, size_t len,
 	return 0;
 }
 
+/*
+ * isobusfs_send_error_is_temporary - Check if a failed send can be retried
+ * @err: negative errno value of the failed send
+ *
+ * -EADDRNOTAVAIL is reported while the own NAME or the NAME of the receiver has
+ * no address, for example after another node claimed the address. -EAGAIN,
+ * -EBUSY, -ENOBUFS and -ENOMEM mean that buffers are short or the stack is busy.
+ */
+bool isobusfs_send_error_is_temporary(int err)
+{
+	switch (err) {
+	case -EADDRNOTAVAIL:
+	case -EAGAIN:
+	case -EBUSY:
+	case -ENOBUFS:
+	case -ENOMEM:
+		return true;
+	default:
+		return false;
+	}
+}
+
 /* wrapper for send() */
 int isobusfs_send(int sock, const void *data, size_t len,
 		  struct isobusfs_buf_log *isobusfs_tx_buffer)

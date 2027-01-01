@@ -1111,7 +1111,7 @@ static int cmd_pwd(struct isobusfs_priv *priv, const char *options)
 				       isobusfs_cli_int_pwd_state, NULL);
 	if (ret) {
 		pr_int("Error: Unable to send Get Current Dir request.\n");
-		return ret;
+		return 0;
 	}
 	priv->int_busy = true;
 

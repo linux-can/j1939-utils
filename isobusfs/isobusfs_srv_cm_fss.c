@@ -75,28 +75,6 @@ static unsigned int isobusfs_srv_fss_get_rate(struct isobusfs_srv_priv *priv)
 	return ISOBUSFS_CM_F_FS_STATUS_IDLE_RATE;
 }
 
-/*
- * isobusfs_srv_fss_error_is_temporary - Check if a failed send can be retried
- * @err: negative errno value of the failed send
- *
- * -EADDRNOTAVAIL is reported while the NAME of the server has no address, for
- * example after another node claimed the address. -EAGAIN, -EBUSY, -ENOBUFS and
- * -ENOMEM mean that buffers are short or the stack is busy.
- */
-static bool isobusfs_srv_fss_error_is_temporary(int err)
-{
-	switch (err) {
-	case -EADDRNOTAVAIL:
-	case -EAGAIN:
-	case -EBUSY:
-	case -ENOBUFS:
-	case -ENOMEM:
-		return true;
-	default:
-		return false;
-	}
-}
-
 /**
  * isobusfs_srv_fss_send - Send periodic File Server Status messages
  * @priv: Pointer to the private data structure of the ISOBUS file server
@@ -133,7 +111,7 @@ int isobusfs_srv_fss_send(struct isobusfs_srv_priv *priv)
 		ret = -errno;
 		pr_warn("Failed to send FS status message, error code: %d (%s)",
 			ret, strerror(-ret));
-		if (!isobusfs_srv_fss_error_is_temporary(ret))
+		if (!isobusfs_send_error_is_temporary(ret))
 			return ret;
 	} else {
 		pr_debug("> tx FS status: 0x%02x, opened files: %d",
