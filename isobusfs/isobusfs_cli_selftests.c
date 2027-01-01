@@ -3432,8 +3432,9 @@ test_fail:
 struct isobusfs_cli_test_ap_case {
 	const char *path;
 	uint8_t flags;
-	/* bytes the first Read File after the open returns */
+	/* bytes the first Read File after the open returns, and its error code */
 	uint32_t length;
+	uint8_t error_code;
 	/* file pointer after that read */
 	uint32_t position;
 };
@@ -3444,21 +3445,26 @@ struct isobusfs_cli_test_ap_case {
  * Append puts the file pointer at the end of the file, random access at
  * its start (ISO/DIS 11783-13:2021 B.14, C.3.3.1 examples 3, 4, 7 and 8).
  * So the first read after an open for appending is at the end of the file:
- * no data and "File pointer at end of file" (C.3.5.1). An open for writing
- * only cannot read, so it has no row. The vol2 rows need the writeable
- * volume, as the test before.
+ * no data and "File pointer at end of file" (C.3.5.1). A file opened for
+ * writing only cannot be read: "Access denied" (C.3.5.3). The vol2 rows need
+ * the writeable volume, as the test before.
  */
 static const struct isobusfs_cli_test_ap_case test_ap_cases[] = {
 	{ "\\\\vol1\\dir1\\dir2\\file1k", ISOBUSFS_FA_OPEN_FILE_RO,
-	  TEST_AP_READ_SIZE,
+	  TEST_AP_READ_SIZE, ISOBUSFS_ERR_SUCCESS,
 	  .position = TEST_AP_READ_SIZE },
 	{ "\\\\vol1\\dir1\\dir2\\file1k",
 	  ISOBUSFS_FA_OPEN_FILE_RO | ISOBUSFS_FA_OPEN_APPEND, 0,
+	  ISOBUSFS_ERR_END_OF_FILE,
 	  .position = 1024 },
 	{ "\\\\vol2\\rw_file", ISOBUSFS_FA_OPEN_FILE_WR, TEST_AP_READ_SIZE,
+	  ISOBUSFS_ERR_SUCCESS,
 	  .position = TEST_AP_READ_SIZE },
 	{ "\\\\vol2\\rw_file", ISOBUSFS_FA_OPEN_FILE_WR | ISOBUSFS_FA_OPEN_APPEND,
-	  0,
+	  0, ISOBUSFS_ERR_END_OF_FILE,
+	  .position = 1024 },
+	{ "\\\\vol2\\wa_file", ISOBUSFS_FA_OPEN_FILE_WO | ISOBUSFS_FA_OPEN_APPEND,
+	  0, ISOBUSFS_ERR_ACCESS_DENIED,
 	  .position = 1024 },
 };
 
@@ -3467,7 +3473,7 @@ static int isobusfs_cli_test_ap(struct isobusfs_priv *priv, bool *complete)
 	static unsigned int idx;
 	const struct isobusfs_cli_test_ap_case *tc;
 	struct timespec current_time;
-	uint8_t expected_error;
+	size_t len;
 	int ret;
 
 	clock_gettime(CLOCK_MONOTONIC, &current_time);
@@ -3495,17 +3501,19 @@ static int isobusfs_cli_test_ap(struct isobusfs_priv *priv, bool *complete)
 		if (ret)
 			goto close_fail;
 		return 0;
+	case ISOBUSFS_CLI_STATE_RF_FAIL:
 	case ISOBUSFS_CLI_STATE_RF_DONE:
 		tc = &test_ap_cases[idx];
+		/* a failed read leaves read_data_len as it was */
+		len = priv->state == ISOBUSFS_CLI_STATE_RF_DONE ?
+			priv->read_data_len : 0;
 		free(priv->read_data);
 		priv->read_data = NULL;
-		expected_error = tc->length ? ISOBUSFS_ERR_SUCCESS :
-					      ISOBUSFS_ERR_END_OF_FILE;
-		if (priv->read_data_len != tc->length ||
-		    priv->error_code != expected_error) {
+		if (len != tc->length ||
+		    priv->error_code != tc->error_code) {
 			pr_err("append pointer test failed: %s, flags 0x%02x: %zu bytes, error code %d, expected %u bytes, error code %d",
-			       tc->path, tc->flags, priv->read_data_len,
-			       priv->error_code, tc->length, expected_error);
+			       tc->path, tc->flags, len, priv->error_code,
+			       tc->length, tc->error_code);
 			ret = -EINVAL;
 			goto close_fail;
 		}
@@ -3541,11 +3549,6 @@ static int isobusfs_cli_test_ap(struct isobusfs_priv *priv, bool *complete)
 		       priv->error_code);
 		ret = -EINVAL;
 		goto test_fail;
-	case ISOBUSFS_CLI_STATE_RF_FAIL:
-		pr_err("append pointer test failed: cannot read %s, error code %d",
-		       test_ap_cases[idx].path, priv->error_code);
-		ret = -EINVAL;
-		goto close_fail;
 	case ISOBUSFS_CLI_STATE_SF_FAIL:
 		pr_err("append pointer test failed: cannot seek in %s, error code %d",
 		       test_ap_cases[idx].path, priv->error_code);

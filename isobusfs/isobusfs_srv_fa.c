@@ -854,7 +854,8 @@ static int isobusfs_srv_read_file(struct isobusfs_srv_handles *handle,
 	if (*readed_size < 0) {
 		switch (errno) {
 		case EBADF:
-			return ISOBUSFS_ERR_INVALID_HANDLE;
+			/* C.3.5.3: the file was opened for writing only */
+			return ISOBUSFS_ERR_ACCESS_DENIED;
 		case EFAULT:
 			return ISOBUSFS_ERR_OUT_OF_MEM;
 		case EIO:
