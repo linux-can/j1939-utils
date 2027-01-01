@@ -59,6 +59,8 @@ for f in rw_file wa_file wo_file hl_file sh_file; do
 done
 # a second name for sh_file
 ln vol2/sh_file vol2/sh_link
+# not a regular file: an open must neither block nor succeed
+mkfifo vol2/fifo
 
 # File and directory names testing
 mkdir 'dir1/dir2/special_chars_*?/'

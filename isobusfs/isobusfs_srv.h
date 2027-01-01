@@ -108,7 +108,12 @@ struct isobusfs_srv_handles {
 	uint8_t volume_attributes;
 	/* a file opened for writing only or for reading and writing */
 	bool write_access;
-	/* device and inode of the file; they find it under any name */
+	/* a file opened with the exclusive flag (B.14 bit 4) */
+	bool exclusive;
+	/*
+	 * device and inode of a file, which find it under any name; a
+	 * directory handle keeps 0, so it matches no file
+	 */
 	dev_t dev;
 	ino_t ino;
 	struct isobusfs_srv_client *clients[ISOBUSFS_SRV_MAX_CLIENTS];
