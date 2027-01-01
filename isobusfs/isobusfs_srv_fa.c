@@ -118,6 +118,20 @@ isobusfs_srv_get_client_handle(struct isobusfs_srv_priv *priv,
 	return NULL;
 }
 
+/*
+ * The error code for a handle that isobusfs_srv_get_client_handle() refused:
+ * "Access denied" for one that another client opened, or "Invalid Handle"
+ * (ISO/DIS 11783-13:2021 C.3.4.3, C.3.5.3, C.3.7.2).
+ */
+static uint8_t isobusfs_srv_handle_error(struct isobusfs_srv_priv *priv,
+					 int handle)
+{
+	struct isobusfs_srv_handles *hdl = isobusfs_srv_get_handle(priv, handle);
+
+	return hdl && hdl->path ? ISOBUSFS_ERR_ACCESS_DENIED :
+				  ISOBUSFS_ERR_INVALID_HANDLE;
+}
+
 static int isobusfs_srv_release_handle(struct isobusfs_srv_priv *priv,
 				       struct isobusfs_srv_client *client,
 				       int handle)
@@ -1181,7 +1195,7 @@ static int isobusfs_srv_fa_rf_req(struct isobusfs_srv_priv *priv,
 	handle = isobusfs_srv_get_client_handle(priv, client, req->handle);
 	if (!handle) {
 		pr_warn("failed to find file with handle: %x", req->handle);
-		error_code = ISOBUSFS_ERR_INVALID_HANDLE;
+		error_code = isobusfs_srv_handle_error(priv, req->handle);
 		goto send_response;
 	}
 
@@ -1408,7 +1422,7 @@ static int isobusfs_srv_fa_sf_req(struct isobusfs_srv_priv *priv,
 	handle = isobusfs_srv_get_client_handle(priv, client, req->handle);
 	if (!handle) {
 		pr_warn("failed to find handle: %x", req->handle);
-		error_code = ISOBUSFS_ERR_INVALID_HANDLE;
+		error_code = isobusfs_srv_handle_error(priv, req->handle);
 		goto send_response;
 	}
 
@@ -1466,7 +1480,8 @@ static int isobusfs_srv_fa_cf_req(struct isobusfs_srv_priv *priv,
 		pr_warn("failed to release handle: %x", req->handle);
 		switch (ret) {
 		case -ENOENT:
-			error_code = ISOBUSFS_ERR_INVALID_HANDLE;
+			error_code = isobusfs_srv_handle_error(priv,
+							       req->handle);
 			break;
 		default:
 			error_code = ISOBUSFS_ERR_OTHER;

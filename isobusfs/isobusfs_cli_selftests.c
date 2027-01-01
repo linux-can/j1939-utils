@@ -2272,6 +2272,8 @@ test_fail:
  * - B's open of A's file must get another handle than A's.
  * - B's open for writing of the file that A has open for writing must be
  *   "Access denied" (C.3.3.3).
+ * - B's read, seek and close with A's handle must be "Access denied", as B did
+ *   not open it (C.3.4.3, C.3.5.3, C.3.7.2), and A can still read with it.
  * - B's read after A left must return the next word of its file: a server that
  *   moves the clients in its table when one is removed leaves B's handles with
  *   B's old slot, and B gets an error for its own handle.
@@ -2327,6 +2329,10 @@ enum isobusfs_cli_test_cr_step {
 	TEST_CR_B_OPEN_WRITE,
 	TEST_CR_B_READ,
 	TEST_CR_B_READ_AGAIN,
+	TEST_CR_B_READ_HANDLE_A,
+	TEST_CR_B_SEEK_HANDLE_A,
+	TEST_CR_B_CLOSE_HANDLE_A,
+	TEST_CR_A_READ,
 	TEST_CR_SILENCE,
 	TEST_CR_B_READ_AFTER,
 	TEST_CR_B_READ_A_PATH,
@@ -2350,6 +2356,10 @@ static const char * const test_cr_step_names[] = {
 	[TEST_CR_B_OPEN_WRITE] = "second open for writing by B",
 	[TEST_CR_B_READ] = "read by B",
 	[TEST_CR_B_READ_AGAIN] = "repeated read by B",
+	[TEST_CR_B_READ_HANDLE_A] = "read by B with A's handle",
+	[TEST_CR_B_SEEK_HANDLE_A] = "seek by B with A's handle",
+	[TEST_CR_B_CLOSE_HANDLE_A] = "close by B with A's handle",
+	[TEST_CR_A_READ] = "read by A after B tried to close its handle",
 	[TEST_CR_SILENCE] = "silence of A",
 	[TEST_CR_B_READ_AFTER] = "read by B after A left",
 	[TEST_CR_B_READ_A_PATH] = "read of A's file by B after A left",
@@ -2484,6 +2494,22 @@ static int isobusfs_cli_test_cr_read(int sock, uint8_t tan, uint8_t handle)
 	req.tan = tan;
 	req.handle = handle;
 	req.count = htole16(TEST_CR_READ_SIZE);
+
+	return send(sock, &req, sizeof(req), 0) < 0 ? -errno : 0;
+}
+
+static int isobusfs_cli_test_cr_seek(int sock, uint8_t tan, uint8_t handle)
+{
+	struct isobusfs_fa_seekf_req req;
+
+	req.fs_function =
+		isobusfs_cg_function_to_buf(ISOBUSFS_CG_FILE_ACCESS,
+					    ISOBUSFS_FA_F_SEEK_FILE_REQ);
+	req.tan = tan;
+	req.handle = handle;
+	req.position_mode = ISOBUSFS_FA_SEEK_SET;
+	/* not where the file pointer is, so that the next read shows a move */
+	req.offset = htole32(4);
 
 	return send(sock, &req, sizeof(req), 0) < 0 ? -errno : 0;
 }
@@ -2678,10 +2704,16 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 		break;
 	case TEST_CR_B_READ:
 	case TEST_CR_B_READ_AGAIN:
+	case TEST_CR_B_READ_HANDLE_A:
+	case TEST_CR_A_READ:
 	case TEST_CR_B_READ_AFTER:
 	case TEST_CR_B_READ_A_PATH:
 		cg = ISOBUSFS_CG_FILE_ACCESS;
 		function = ISOBUSFS_FA_F_READ_FILE_RES;
+		break;
+	case TEST_CR_B_SEEK_HANDLE_A:
+		cg = ISOBUSFS_CG_FILE_ACCESS;
+		function = ISOBUSFS_FA_F_SEEK_FILE_RES;
 		break;
 	default:
 		cg = ISOBUSFS_CG_FILE_ACCESS;
@@ -2696,6 +2728,7 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 	case TEST_CR_A_OPEN:
 	case TEST_CR_A_OPEN_OWN:
 	case TEST_CR_A_OPEN_WRITE:
+	case TEST_CR_A_READ:
 	case TEST_CR_A_GET_CD_AGAIN:
 		sock = sock_a;
 		break;
@@ -2723,7 +2756,10 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 	 */
 	volume_status = buf[1];
 	error_code = is_volume ? buf[3] : buf[2];
-	expected_error = step == TEST_CR_B_OPEN_WRITE ?
+	expected_error = step == TEST_CR_B_OPEN_WRITE ||
+			 step == TEST_CR_B_READ_HANDLE_A ||
+			 step == TEST_CR_B_SEEK_HANDLE_A ||
+			 step == TEST_CR_B_CLOSE_HANDLE_A ?
 			 ISOBUSFS_ERR_ACCESS_DENIED : ISOBUSFS_ERR_SUCCESS;
 	if (error_code != expected_error) {
 		pr_err("client removal test failed: %s: error code %d, expected %d",
@@ -2761,6 +2797,7 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 		break;
 	case TEST_CR_B_READ:
 	case TEST_CR_B_READ_AGAIN:
+	case TEST_CR_A_READ:
 	case TEST_CR_B_READ_AFTER:
 	case TEST_CR_B_READ_A_PATH:
 		if (len < (ssize_t)sizeof(*rf) ||
@@ -2874,6 +2911,22 @@ static int isobusfs_cli_test_cr(struct isobusfs_priv *priv, bool *complete)
 			step = TEST_CR_B_READ_AGAIN;
 			break;
 		}
+		ret = isobusfs_cli_test_cr_read(sock_b, ++tan, handle_a);
+		step = TEST_CR_B_READ_HANDLE_A;
+		break;
+	case TEST_CR_B_READ_HANDLE_A:
+		ret = isobusfs_cli_test_cr_seek(sock_b, ++tan, handle_a);
+		step = TEST_CR_B_SEEK_HANDLE_A;
+		break;
+	case TEST_CR_B_SEEK_HANDLE_A:
+		ret = isobusfs_cli_test_cr_close(sock_b, ++tan, handle_a);
+		step = TEST_CR_B_CLOSE_HANDLE_A;
+		break;
+	case TEST_CR_B_CLOSE_HANDLE_A:
+		ret = isobusfs_cli_test_cr_read(sock_a, ++tan, handle_a);
+		step = TEST_CR_A_READ;
+		break;
+	case TEST_CR_A_READ:
 		last_ccm = now;
 		step = TEST_CR_SILENCE;
 		break;
