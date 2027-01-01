@@ -16,25 +16,23 @@
 #include "isobusfs_cmn_fa.h"
 
 /*
- * A file that is open through two volumes that share a directory has a
- * handle for each volume, so that each handle keeps its own volume.
+ * Whether a handle has the file of @st open for write access. The device
+ * and inode find it also under another name: a link, another case on a
+ * file system that ignores case, or another volume.
  */
-static struct isobusfs_srv_handles *
-isobusfs_srv_walk_handles(struct isobusfs_srv_priv *priv, const char *path,
-			  const struct isobusfs_srv_volume *volume)
+static bool isobusfs_srv_is_open_for_write(struct isobusfs_srv_priv *priv,
+					   const struct stat *st)
 {
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(priv->handles); i++) {
-		if (priv->handles[i].path == NULL)
-			continue;
-
-		if (!strcmp(priv->handles[i].path, path) &&
-		    priv->handles[i].volume == volume)
-			return &priv->handles[i];
+		if (priv->handles[i].path && priv->handles[i].write_access &&
+		    priv->handles[i].dev == st->st_dev &&
+		    priv->handles[i].ino == st->st_ino)
+			return true;
 	}
 
-	return NULL;
+	return false;
 }
 
 static int isobusfs_srv_add_file(struct isobusfs_srv_priv *priv,
@@ -44,7 +42,7 @@ static int isobusfs_srv_add_file(struct isobusfs_srv_priv *priv,
 
 	if (priv->handles_count >= (int)ARRAY_SIZE(priv->handles)) {
 		pr_err("too many handles");
-		return -ENOSPC;
+		return -EMFILE;
 	}
 
 	for (j = 0; j < ARRAY_SIZE(priv->handles); j++) {
@@ -81,33 +79,12 @@ static int isobusfs_srv_add_client_to_file(struct isobusfs_srv_handles *file,
 		}
 	}
 
+	/*
+	 * Not reached: a handle has a slot for each of the
+	 * ISOBUSFS_SRV_MAX_CLIENTS clients.
+	 */
 	pr_err("%s: can't add client to file", __func__);
-	return -ENOENT;
-}
-
-/* @file is the handle to reuse, or NULL for a new one */
-static int isobusfs_srv_request_file(struct isobusfs_srv_priv *priv,
-				     struct isobusfs_srv_client *client,
-				     struct isobusfs_srv_handles *file,
-				     const char *path, int fd, DIR *dir)
-{
-	int handle, ret;
-
-	if (!file) {
-		handle = isobusfs_srv_add_file(priv, path, fd, dir);
-		if (handle < 0)
-			return handle;
-
-		file = &priv->handles[handle];
-	} else {
-		handle = file - priv->handles;
-	}
-
-	ret = isobusfs_srv_add_client_to_file(file, client);
-	if (ret < 0)
-		return ret;
-
-	return handle;
+	return -EMFILE;
 }
 
 static struct isobusfs_srv_handles *
@@ -139,6 +116,20 @@ isobusfs_srv_get_client_handle(struct isobusfs_srv_priv *priv,
 	}
 
 	return NULL;
+}
+
+/*
+ * The error code for a handle that isobusfs_srv_get_client_handle() refused:
+ * "Access denied" for one that another client opened, or "Invalid Handle"
+ * (ISO/DIS 11783-13:2021 C.3.4.3, C.3.5.3, C.3.7.2).
+ */
+static uint8_t isobusfs_srv_handle_error(struct isobusfs_srv_priv *priv,
+					 int handle)
+{
+	struct isobusfs_srv_handles *hdl = isobusfs_srv_get_handle(priv, handle);
+
+	return hdl && hdl->path ? ISOBUSFS_ERR_ACCESS_DENIED :
+				  ISOBUSFS_ERR_INVALID_HANDLE;
 }
 
 static int isobusfs_srv_release_handle(struct isobusfs_srv_priv *priv,
@@ -447,6 +438,43 @@ bool isobusfs_srv_fa_mfs_denied(struct isobusfs_srv_priv *priv,
 	return false;
 }
 
+/*
+ * ISO/DIS 11783-13:2021 C.3.3.3: Open File for writing, or with the create
+ * flag, is refused with "Access denied" on a volume that is not writeable
+ * (--writeable-volume). C.3.3.3 also allows "Volume out of free space" for an
+ * existing file; "Access denied" names the read-only volume and covers the
+ * create flag as well. The volume that the path names counts: a volume inside
+ * a writeable one can be written through the outer one. Creating a new volume,
+ * a path of only a volume name, is refused as well. Any other path on an
+ * unknown volume is left to the path conversion; @pattern is the last name of
+ * such a path if isobusfs_srv_split_pattern() took it off, or NULL.
+ */
+static bool isobusfs_srv_fa_write_denied(struct isobusfs_srv_priv *priv,
+					 const char *abs_path,
+					 const char *pattern, uint8_t flags)
+{
+	uint8_t access_type = FIELD_GET(ISOBUSFS_FA_OPEN_MASK, flags);
+	struct isobusfs_srv_volume *volume;
+	const char *name_end;
+
+	if (access_type != ISOBUSFS_FA_OPEN_FILE_WO &&
+	    access_type != ISOBUSFS_FA_OPEN_FILE_WR &&
+	    !(flags & ISOBUSFS_FA_CREATE_FILE_DIR))
+		return false;
+
+	volume = isobusfs_srv_find_volume(priv, abs_path, strlen(abs_path));
+	if (volume)
+		return !volume->writeable;
+
+	/* the name after "\\", with or without a "\" behind it */
+	if (!(flags & ISOBUSFS_FA_CREATE_FILE_DIR) || pattern ||
+	    strlen(abs_path) < 3)
+		return false;
+	name_end = strchr(abs_path + 2, '\\');
+
+	return !name_end || name_end[1] == '\0';
+}
+
 static int isobusfs_srv_fa_open_directory(struct isobusfs_srv_priv *priv,
 					  struct isobusfs_srv_client *client,
 					  const char *path, size_t path_len,
@@ -460,7 +488,7 @@ static int isobusfs_srv_fa_open_directory(struct isobusfs_srv_priv *priv,
 
 	ret = isobusfs_path_to_linux_path(priv, path, path_len, linux_path, sizeof(linux_path));
 	if (ret < 0)
-		return ret;
+		return ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND;
 
 	dir = opendir(linux_path);
 	if (!dir) {
@@ -516,20 +544,22 @@ static int isobusfs_srv_fa_open_directory(struct isobusfs_srv_priv *priv,
 static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 				     struct isobusfs_srv_client *client,
 				     const char *path, size_t path_len,
-				     const struct isobusfs_srv_volume *volume,
 				     uint8_t flags, uint8_t *handle)
 {
 	char linux_path[ISOBUSFS_SRV_MAX_PATH_LEN];
-	struct isobusfs_srv_handles *hdl;
 	struct stat file_stat;
+	bool truncate_file = false;
+	bool write_access;
 	int open_flags = 0;
 	int file_index;
 	int ret, fd;
 
 	ret = isobusfs_path_to_linux_path(priv, path, path_len,
 					  linux_path, sizeof(linux_path));
+	/* -EINVAL is the volume list "\\", which is a directory */
 	if (ret < 0)
-		return ret;
+		return ret == -EINVAL ? ISOBUSFS_ERR_INVALID_ACCESS :
+					ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND;
 
 	pr_debug("convert ISOBUS FS path to linux path: %.*s -> %s",
 		 (int)path_len, path, linux_path);
@@ -541,11 +571,11 @@ static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 		break;
 	case ISOBUSFS_FA_OPEN_FILE_WO:
 		open_flags |= O_WRONLY;
+		/* C.3.3.1: writing only, with random access, empties the file */
+		truncate_file = !(flags & ISOBUSFS_FA_OPEN_APPEND);
 		break;
 	case ISOBUSFS_FA_OPEN_FILE_WR:
 		open_flags |= O_RDWR;
-		if (!(flags & ISOBUSFS_FA_OPEN_APPEND))
-			open_flags |= O_TRUNC;
 		break;
 	default:
 		return ISOBUSFS_ERR_INVALID_ACCESS;
@@ -554,53 +584,80 @@ static int isobusfs_srv_fa_open_file(struct isobusfs_srv_priv *priv,
 	if (flags & ISOBUSFS_FA_OPEN_APPEND)
 		open_flags |= O_APPEND;
 
-	/* Check if the file is already opened */
-	hdl = isobusfs_srv_walk_handles(priv, linux_path, volume);
-	if (hdl) {
-		pr_warn("Handle: %s is already opened by client: %x\n",
-			linux_path, client->addr);
-		fd = hdl->fd;
-	} else {
-		/* Open the file if not already opened */
-		fd = open(linux_path, open_flags);
-		if (fd < 0) {
-			switch (errno) {
-			case EACCES:
-				return ISOBUSFS_ERR_ACCESS_DENIED;
-			case EINVAL:
-				return ISOBUSFS_ERR_INVALID_ACCESS;
-			case EMFILE:
-			case ENFILE:
-				return ISOBUSFS_ERR_TOO_MANY_FILES_OPEN;
-			case ENOENT:
-				return ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND;
-			case ENOMEM:
-				return ISOBUSFS_ERR_OUT_OF_MEM;
-			default:
-				return ISOBUSFS_ERR_OTHER;
-			}
-		}
-		/* Check if the opened path is a regular file */
-		if (fstat(fd, &file_stat) < 0) {
-			close(fd);
+	write_access = (flags & ISOBUSFS_FA_OPEN_MASK) !=
+		       ISOBUSFS_FA_OPEN_FILE_RO;
+
+	/*
+	 * Each Open File gets its own file descriptor, so its own file
+	 * pointer and access mode, also on a file that is already open.
+	 */
+	fd = open(linux_path, open_flags);
+	if (fd < 0) {
+		switch (errno) {
+		case EACCES:
+		case EROFS:
+			return ISOBUSFS_ERR_ACCESS_DENIED;
+		case EINVAL:
+		case EISDIR:
+			return ISOBUSFS_ERR_INVALID_ACCESS;
+		case EMFILE:
+		case ENFILE:
+			return ISOBUSFS_ERR_TOO_MANY_FILES_OPEN;
+		case ENOENT:
+			return ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND;
+		case ENOMEM:
+			return ISOBUSFS_ERR_OUT_OF_MEM;
+		default:
 			return ISOBUSFS_ERR_OTHER;
 		}
-
-		if (!S_ISREG(file_stat.st_mode)) {
-			close(fd);
-			/* Invalid access (not a regular file) */
-			return ISOBUSFS_ERR_INVALID_ACCESS;
-		}
+	}
+	/* Check if the opened path is a regular file */
+	if (fstat(fd, &file_stat) < 0) {
+		close(fd);
+		return ISOBUSFS_ERR_OTHER;
 	}
 
-	/* Request the file, which also handles refcount and client list 
-	 * updates
+	if (!S_ISREG(file_stat.st_mode)) {
+		close(fd);
+		/* Invalid access (not a regular file) */
+		return ISOBUSFS_ERR_INVALID_ACCESS;
+	}
+
+	/*
+	 * C.3.3.3: a second write access to a file is "Access denied".
+	 * open() does not truncate; that comes last.
 	 */
-	file_index = isobusfs_srv_request_file(priv, client, hdl, linux_path,
-					       fd, NULL);
+	if (write_access && isobusfs_srv_is_open_for_write(priv, &file_stat)) {
+		close(fd);
+		return ISOBUSFS_ERR_ACCESS_DENIED;
+	}
+
+	/*
+	 * B.14: append puts the file pointer at the end of the file, also
+	 * for reading. O_APPEND only moves it for a write.
+	 */
+	if ((flags & ISOBUSFS_FA_OPEN_APPEND) && lseek(fd, 0, SEEK_END) < 0) {
+		close(fd);
+		return ISOBUSFS_ERR_OTHER;
+	}
+
+	file_index = isobusfs_srv_add_file(priv, linux_path, fd, NULL);
 	if (file_index < 0) {
 		close(fd);
 		return file_index;
+	}
+
+	/* cannot fail: all client slots of a new handle are free */
+	isobusfs_srv_add_client_to_file(&priv->handles[file_index], client);
+	priv->handles[file_index].write_access = write_access;
+	priv->handles[file_index].dev = file_stat.st_dev;
+	priv->handles[file_index].ino = file_stat.st_ino;
+
+	/* Only now, so that a refused open leaves the file as it was */
+	if (truncate_file && ftruncate(fd, 0) < 0) {
+		ret = -errno;
+		isobusfs_srv_release_handle(priv, client, file_index);
+		return linux_error_to_isobusfs_error(ret);
 	}
 
 	*handle = (uint8_t)file_index;
@@ -717,7 +774,8 @@ static int isobusfs_srv_fa_open_file_req(struct isobusfs_srv_priv *priv,
 	pr_debug("< rx: Open File Request. from client 0x%2x: %.*s. Current directory: %s",
 		 client->addr, name_len, req->name, client->current_dir);
 
-	if (isobusfs_srv_fa_mfs_denied(priv, client, abs_path)) {
+	if (isobusfs_srv_fa_mfs_denied(priv, client, abs_path) ||
+	    isobusfs_srv_fa_write_denied(priv, abs_path, pattern, req->flags)) {
 		free(pattern);
 		error_code = ISOBUSFS_ERR_ACCESS_DENIED;
 		goto send_response;
@@ -726,15 +784,21 @@ static int isobusfs_srv_fa_open_file_req(struct isobusfs_srv_priv *priv,
 	volume = isobusfs_srv_find_volume(priv, abs_path, strlen(abs_path));
 
 	if (access_type == ISOBUSFS_FA_OPEN_DIR) {
-		error_code = isobusfs_srv_fa_open_directory(priv, client, abs_path,
-							    abs_path_len, pattern,
-							    &handle);
+		ret = isobusfs_srv_fa_open_directory(priv, client, abs_path,
+						     abs_path_len, pattern,
+						     &handle);
+		if (ret < 0)
+			ret = linux_error_to_isobusfs_error(ret);
+		error_code = ret;
 		if (error_code)
 			free(pattern);
 	} else {
-		error_code = isobusfs_srv_fa_open_file(priv, client, abs_path,
-						       abs_path_len, volume,
-						       req->flags, &handle);
+		ret = isobusfs_srv_fa_open_file(priv, client, abs_path,
+						abs_path_len, req->flags,
+						&handle);
+		if (ret < 0)
+			ret = linux_error_to_isobusfs_error(ret);
+		error_code = ret;
 	}
 
 	if (!error_code) {
@@ -781,7 +845,8 @@ static int isobusfs_srv_read_file(struct isobusfs_srv_handles *handle,
 	if (*readed_size < 0) {
 		switch (errno) {
 		case EBADF:
-			return ISOBUSFS_ERR_INVALID_HANDLE;
+			/* C.3.5.3: the file was opened for writing only */
+			return ISOBUSFS_ERR_ACCESS_DENIED;
 		case EFAULT:
 			return ISOBUSFS_ERR_OUT_OF_MEM;
 		case EIO:
@@ -1130,7 +1195,7 @@ static int isobusfs_srv_fa_rf_req(struct isobusfs_srv_priv *priv,
 	handle = isobusfs_srv_get_client_handle(priv, client, req->handle);
 	if (!handle) {
 		pr_warn("failed to find file with handle: %x", req->handle);
-		error_code = ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND;
+		error_code = isobusfs_srv_handle_error(priv, req->handle);
 		goto send_response;
 	}
 
@@ -1213,62 +1278,64 @@ free_res:
 	return ret;
 }
 
+/*
+ * ISO/DIS 11783-13:2021 C.3.4.1: a seek to before the start or past the end
+ * of the file is refused, and the file pointer does not move. The error is
+ * "Invalid Request Length", or "File pointer at end of file" for a seek past
+ * the end with the file pointer already at the end. A file pointer beyond the
+ * end, as the file got shorter, counts as at the end.
+ */
 static int isobusfs_srv_seek(struct isobusfs_srv_priv *priv,
 			     struct isobusfs_srv_handles *handle, int32_t offset,
 			     uint8_t position_mode)
 {
-	int whence;
-	off_t offs;
+	struct stat st;
+	int64_t pos;
+	off_t cur;
+
+	/*
+	 * The response reports handle->offset, also after a failed seek, and
+	 * Read File moves the file pointer without updating it.
+	 */
+	cur = lseek(handle->fd, 0, SEEK_CUR);
+	if (cur < 0 || fstat(handle->fd, &st) < 0) {
+		pr_warn("Failed to get the file position or size: %s",
+			strerror(errno));
+		return ISOBUSFS_ERR_OTHER;
+	}
+	handle->offset = cur;
 
 	switch (position_mode) {
 	case ISOBUSFS_FA_SEEK_SET:
-		whence = SEEK_SET;
-		if (offset < 0) {
-			pr_warn("Invalid offset. Offset must be positive.");
-			return ISOBUSFS_ERR_INVALID_REQUESTED_LENGHT;
-		}
+		pos = offset;
 		break;
 	case ISOBUSFS_FA_SEEK_CUR:
-		whence = SEEK_CUR;
-		if (offset < 0 && handle->offset < -offset) {
-			pr_warn("Invalid offset. Negative offset is too big.");
-			return ISOBUSFS_ERR_INVALID_REQUESTED_LENGHT;
-		}
+		pos = (int64_t)cur + offset;
 		break;
 	case ISOBUSFS_FA_SEEK_END:
-		whence = SEEK_END;
-		if (offset > 0) {
-			pr_warn("Invalid offset. Offset must be negative");
-			return ISOBUSFS_ERR_INVALID_REQUESTED_LENGHT;
-		}
+		pos = (int64_t)st.st_size + offset;
 		break;
 	default:
 		pr_warn("invalid position mode");
 		return ISOBUSFS_ERR_OTHER;
 	}
 
-	/* seek file */
-	offs = lseek(handle->fd, offset, whence);
-	if (offs < 0) {
-		pr_warn("Failed to seek file");
+	if (pos > st.st_size && cur >= st.st_size)
+		return ISOBUSFS_ERR_END_OF_FILE;
 
-		switch (offs) {
-		case EBADF:
-			return ISOBUSFS_ERR_INVALID_HANDLE;
-		case EINVAL:
-			return ISOBUSFS_ERR_INVALID_REQUESTED_LENGHT;
-		case ENXIO:
-			return ISOBUSFS_ERR_END_OF_FILE;
-		case EOVERFLOW:
-			return ISOBUSFS_ERR_OUT_OF_MEM;
-		case ESPIPE:
-			return ISOBUSFS_ERR_ACCESS_DENIED;
-		default:
-			return ISOBUSFS_ERR_OTHER;
-		}
+	if (pos < 0 || pos > st.st_size) {
+		pr_warn("Invalid offset %d, position mode %u", offset,
+			position_mode);
+		return ISOBUSFS_ERR_INVALID_REQUESTED_LENGHT;
 	}
 
-	handle->offset = offs;
+	if (lseek(handle->fd, pos, SEEK_SET) < 0) {
+		pr_warn("Failed to seek file: %s", strerror(errno));
+		/* C.3.4.3 gives this code if the file pointer cannot be moved */
+		return ISOBUSFS_ERR_ON_READ;
+	}
+
+	handle->offset = pos;
 
 	return ISOBUSFS_ERR_SUCCESS;
 }
@@ -1355,7 +1422,7 @@ static int isobusfs_srv_fa_sf_req(struct isobusfs_srv_priv *priv,
 	handle = isobusfs_srv_get_client_handle(priv, client, req->handle);
 	if (!handle) {
 		pr_warn("failed to find handle: %x", req->handle);
-		error_code = ISOBUSFS_ERR_INVALID_HANDLE;
+		error_code = isobusfs_srv_handle_error(priv, req->handle);
 		goto send_response;
 	}
 
@@ -1413,7 +1480,8 @@ static int isobusfs_srv_fa_cf_req(struct isobusfs_srv_priv *priv,
 		pr_warn("failed to release handle: %x", req->handle);
 		switch (ret) {
 		case -ENOENT:
-			error_code = ISOBUSFS_ERR_FILE_ORPATH_NOT_FOUND;
+			error_code = isobusfs_srv_handle_error(priv,
+							       req->handle);
 			break;
 		default:
 			error_code = ISOBUSFS_ERR_OTHER;

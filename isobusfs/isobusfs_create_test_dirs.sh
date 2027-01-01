@@ -8,7 +8,7 @@
 # directory, which should be empty:
 #
 #   isobusfs-srv -i vcan0 -a 80 -v vol1:<this directory> \
-#	-v vol2:<this directory>/vol2 -d vol1
+#	-v vol2:<this directory>/vol2 -w vol2 -d vol1
 #   isobusfs-cli -i vcan0 -a 90 -r 80, then the command "selftest"
 #
 # With two volumes, the server needs the default volume -d.
@@ -51,6 +51,14 @@ echo "hello" > vol2/MCMC9999/file0
 
 "$(dirname "$0")"/isobusfs_create_test_file.sh dir1/dir2/file1k 1024
 "$(dirname "$0")"/isobusfs_create_test_file.sh dir1/dir2/file1m 1048576
+
+# The files of the writeable volume vol2. The selftest empties wo_file
+# and sh_file, so build the volumes again before the next one.
+for f in rw_file wa_file wo_file hl_file sh_file; do
+	"$(dirname "$0")"/isobusfs_create_test_file.sh vol2/$f 1024
+done
+# a second name for sh_file
+ln vol2/sh_file vol2/sh_link
 
 # File and directory names testing
 mkdir 'dir1/dir2/special_chars_*?/'

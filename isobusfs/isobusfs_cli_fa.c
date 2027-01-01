@@ -66,6 +66,9 @@ static int isobusfs_cli_fa_sf_res_log(struct isobusfs_priv *priv,
 		return 0;
 
 	if (res->error_code) {
+		/* B.9: the position is valid with "File pointer at end of file" */
+		if (res->error_code == ISOBUSFS_ERR_END_OF_FILE)
+			priv->read_offset = le32toh(res->position);
 		priv->error_code = res->error_code;
 		priv->state = ISOBUSFS_CLI_STATE_SF_FAIL;
 		pr_warn("< rx: Seek File Error - Error code: %d",

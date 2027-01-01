@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <sys/epoll.h>
+#include <sys/types.h>
 #include <dirent.h>
 
 #include "isobusfs_cmn.h"
@@ -105,6 +106,11 @@ struct isobusfs_srv_handles {
 	struct isobusfs_srv_volume *volume;
 	/* B.15 bits 7 to 5, which describe the volume of the handle */
 	uint8_t volume_attributes;
+	/* a file opened for writing only or for reading and writing */
+	bool write_access;
+	/* device and inode of the file; they find it under any name */
+	dev_t dev;
+	ino_t ino;
 	struct isobusfs_srv_client *clients[ISOBUSFS_SRV_MAX_CLIENTS];
 };
 
