@@ -254,6 +254,21 @@ static int isobusfs_cli_rx_one(struct isobusfs_priv *priv, int sock)
 
 	msg->len = ret;
 
+	/*
+	 * Not the response to the last request, such as a second answer to a
+	 * repeated Read File Request that comes after the next request went
+	 * out: drop it, so that the event or isobusfs_cli_fa_rf_res_log()
+	 * keeps waiting for the right one.
+	 */
+	if (msg->buf[0] == isobusfs_cg_function_to_buf(ISOBUSFS_CG_FILE_ACCESS,
+					ISOBUSFS_FA_F_READ_FILE_RES) &&
+	    msg->buf[1] != (uint8_t)(priv->next_tan - 1)) {
+		pr_warn("ignoring a Read File Response with TAN %u, not the last request's",
+			msg->buf[1]);
+		ret = 0;
+		goto free_msg;
+	}
+
 	ret = isobusfs_cli_rx_event(priv, sock, msg, &found);
 	if (ret < 0) {
 		pr_warn("failed to process rx event: %i (%s)\n", ret,

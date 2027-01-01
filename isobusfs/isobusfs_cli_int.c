@@ -77,8 +77,22 @@ static int cmd_dmesg(struct isobusfs_priv *priv, const char *options)
 
 static int cmd_selftest(struct isobusfs_priv *priv, const char *options)
 {
+	bool force = false;
+
+	if (options && !strcmp(options, "--force")) {
+		force = true;
+	} else if (options) {
+		pr_int("Usage: selftest [--force]\n");
+		pr_int("  --force\trun the client removal test on any CAN interface,\n");
+		pr_int("\t\tnot only vcan or vxcan. It sends from the two addresses\n");
+		pr_int("\t\tfollowing the client address (-a) without an address\n");
+		pr_int("\t\tclaim: use it only where they are free. It also checks\n");
+		pr_int("\t\tchoices of isobusfs-srv, so another server can fail it\n");
+		return 0;
+	}
+
 	pr_int("run selftest\n");
-	isobusfs_cli_start_self_tests(priv);
+	isobusfs_cli_start_self_tests(priv, force);
 
 	return 0;
 }
@@ -1097,7 +1111,7 @@ struct command_mapping commands[] = {
 	{"quit", cmd_exit, "exit interactive mode"},
 	{"help", cmd_help, "show this help"},
 	{"dmesg", cmd_dmesg, "show log buffer"},
-	{"selftest", cmd_selftest, "run selftest"},
+	{"selftest", cmd_selftest, "run selftest [--force], see selftest -h"},
 	{"ls", cmd_ls, "list directory"},
 	{"ll", cmd_ll, "list directory with long listing format"},
 	{"cd", cmd_cd, "change directory"},

@@ -139,7 +139,7 @@ static struct isobusfs_srv_client *isobusfs_srv_find_client(
 {
 	int i;
 
-	for (i = 0; i < priv->clients_count; i++) {
+	for (i = 0; i < ISOBUSFS_SRV_MAX_CLIENTS; i++) {
 		struct isobusfs_srv_client *client = &priv->clients[i];
 
 		if (client->sock < 0)
@@ -157,16 +157,13 @@ static struct isobusfs_srv_client *isobusfs_srv_find_client(
  * @priv: Pointer to the isobusfs_srv_priv structure containing clients array
  * @client: Pointer to the isobusfs_srv_client structure to be removed
  *
- * This function removes a client from the list of clients, adjusts the
- * clients array, and decrements the clients_count. The function also closes
- * the client's socket.
+ * This function closes the client's socket, which frees its slot, and
+ * releases its handles and volumes. The slot stays where it is: the
+ * handles and volumes of the other clients point at their slots.
  */
 static void isobusfs_srv_remove_client(struct isobusfs_srv_priv *priv,
 				       struct isobusfs_srv_client *client)
 {
-	int index = client - priv->clients;
-	int i;
-
 	if (client->sock < 0)
 		return;
 
@@ -176,13 +173,8 @@ static void isobusfs_srv_remove_client(struct isobusfs_srv_priv *priv,
 	isobusfs_srv_remove_client_from_handles(priv, client);
 	isobusfs_srv_remove_client_from_volumes(priv, client);
 
-	/* Shift all elements after the removed client to the left by one
-	 * position
-	 */
-	for (i = index; i < priv->clients_count - 1; i++)
-		priv->clients[i] = priv->clients[i + 1];
-
-	priv->clients_count--;
+	free(client->last);
+	client->last = NULL;
 
 	pr_debug("client 0x%02x removed", client->addr);
 }
@@ -223,11 +215,11 @@ static int isobusfs_srv_init_client(struct isobusfs_srv_priv *priv,
 	addr.can_addr.j1939.pgn = ISOBUSFS_PGN_CL_TO_FS;
 	ret = libj1939_bind_socket(client->sock, &addr);
 	if (ret < 0)
-		return ret;
+		goto close_socket;
 
 	ret = isobusfs_cmn_set_linger(client->sock);
 	if (ret < 0)
-		return ret;
+		goto close_socket;
 
 	/* use positive filter to not no allow any unicast messages. At same
 	 * time do not allow any broadcast messages. So, this will be transmit
@@ -246,14 +238,14 @@ static int isobusfs_srv_init_client(struct isobusfs_srv_priv *priv,
 
 	ret = libj1939_socket_prio(client->sock, ISOBUSFS_PRIO_DEFAULT);
 	if (ret < 0)
-		return ret;
+		goto close_socket;
 
 	addr.can_addr.j1939.name = J1939_NO_NAME;
 	addr.can_addr.j1939.addr = client->addr;
 	addr.can_addr.j1939.pgn = ISOBUSFS_PGN_FS_TO_CL;
 	ret = isobusfs_cmn_connect_socket(client->sock, &addr);
 	if (ret < 0)
-		return ret;
+		goto close_socket;
 
 	return 0;
 
@@ -278,22 +270,30 @@ close_socket:
 static struct isobusfs_srv_client *isobusfs_srv_add_client(
 		struct isobusfs_srv_priv *priv, uint8_t addr)
 {
-	struct isobusfs_srv_client *client;
-	int ret;
+	struct isobusfs_srv_client *client = NULL;
+	int ret, i;
 
-	if (priv->clients_count >= ISOBUSFS_SRV_MAX_CLIENTS) {
+	for (i = 0; i < ISOBUSFS_SRV_MAX_CLIENTS; i++) {
+		if (priv->clients[i].sock < 0) {
+			client = &priv->clients[i];
+			break;
+		}
+	}
+
+	if (!client) {
 		pr_warn("too many clients");
 		return NULL;
 	}
 
-	client = &priv->clients[priv->clients_count];
+	/* nothing of a removed client, such as its current directory, stays */
+	memset(client, 0, sizeof(*client));
+	client->sock = -1;
 	client->addr = addr;
 
 	ret = isobusfs_srv_init_client(priv, client);
 	if (ret < 0)
 		return NULL;
 
-	priv->clients_count++;
 	pr_debug("client 0x%02x added", client->addr);
 
 	return client;
@@ -320,6 +320,31 @@ struct isobusfs_srv_client *isobusfs_srv_get_client(
 	client->last_received = priv->cmn.last_time;
 
 	return client;
+}
+
+/*
+ * Get the client at @addr, and start a new session for it if the request
+ * comes with another NAME than the client had: an address claim gave the
+ * address to another device, which gets nothing of the old session, no
+ * handles, no current directory and no kept response. Without both NAMEs
+ * known, J1939_NO_NAME, no new session starts: a sender without an address
+ * claim, or one whose claim the stack of the server has not seen, cannot be
+ * told from the device before it.
+ */
+struct isobusfs_srv_client *isobusfs_srv_get_client_of_name(
+		struct isobusfs_srv_priv *priv, uint8_t addr, uint64_t name)
+{
+	struct isobusfs_srv_client *client;
+
+	client = isobusfs_srv_find_client(priv, addr);
+	if (client && client->name != J1939_NO_NAME &&
+	    name != J1939_NO_NAME && client->name != name) {
+		pr_info("client 0x%02x: another NAME, starting a new session",
+			addr);
+		isobusfs_srv_remove_client(priv, client);
+	}
+
+	return isobusfs_srv_get_client(priv, addr);
 }
 
 struct isobusfs_srv_client *isobusfs_srv_get_client_by_msg(
@@ -349,7 +374,7 @@ void isobusfs_srv_remove_timeouted_clients(struct isobusfs_srv_priv *priv)
 {
 	int i;
 
-	for (i = 0; i < priv->clients_count; i++) {
+	for (i = 0; i < ISOBUSFS_SRV_MAX_CLIENTS; i++) {
 		struct isobusfs_srv_client *client = &priv->clients[i];
 		int64_t time_diff;
 
@@ -359,10 +384,8 @@ void isobusfs_srv_remove_timeouted_clients(struct isobusfs_srv_priv *priv)
 		time_diff = timespec_diff_ms(&priv->cmn.last_time,
 					     &client->last_received);
 
-		if (time_diff > ISOBUSFS_CLIENT_TIMEOUT) {
+		if (time_diff > ISOBUSFS_CLIENT_TIMEOUT)
 			isobusfs_srv_remove_client(priv, client);
-			i--;
-		}
 	}
 }
 

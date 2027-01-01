@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: LGPL-2.0-only
 // SPDX-FileCopyrightText: 2023 Oleksij Rempel <linux@rempel-privat.de>
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -186,29 +188,11 @@ void isobusfs_srv_remove_client_from_handles(struct isobusfs_srv_priv *priv,
 					   struct isobusfs_srv_client *client)
 {
 	unsigned int handle;
-	unsigned int client_index;
 
+	/* the same release as Close File: closedir() and free() included */
 	for (handle = 0; handle < ARRAY_SIZE(priv->handles); handle++) {
-		struct isobusfs_srv_handles *hdl = &priv->handles[handle];
-
-		if (hdl->path == NULL)
-			continue;
-
-		for (client_index = 0; client_index < ARRAY_SIZE(hdl->clients); client_index++) {
-			if (hdl->clients[client_index] == client) {
-				hdl->clients[client_index] = NULL;
-				hdl->refcount--;
-
-				if (hdl->refcount == 0) {
-					close(hdl->fd);
-					free(hdl->pattern);
-					memset(hdl, 0, sizeof(*hdl));
-					priv->handles_count--;
-				}
-
-				break;
-			}
-		}
+		if (isobusfs_srv_get_client_handle(priv, client, handle))
+			isobusfs_srv_release_handle(priv, client, handle);
 	}
 }
 
@@ -305,6 +289,162 @@ static bool isobusfs_srv_match(const char *pattern, const char *name)
 		pattern++;
 
 	return !*pattern;
+}
+
+/*
+ * The code in the name of a manufacturer-specific directory: "MCMC" and
+ * four decimal digits, then @sep or the end of the path. The case is
+ * ignored: on a file system that ignores it, "mcmc9999" is that directory.
+ * -1 for any other name.
+ */
+static int isobusfs_srv_fa_mfs_code(const char *name, char sep)
+{
+	int code = 0;
+	int i;
+
+	if (strncasecmp(name, "MCMC", 4) != 0)
+		return -1;
+
+	for (i = 4; i < 8; i++) {
+		if (!isdigit((unsigned char)name[i]))
+			return -1;
+		code = code * 10 + name[i] - '0';
+	}
+
+	/* vfat and exfat drop dots at the end of a name on lookup */
+	while (name[i] == '.')
+		i++;
+	if (name[i] != sep && name[i] != '\0')
+		return -1;
+
+	return code;
+}
+
+/*
+ * The part of the Linux path @path below the directory @root, or NULL if
+ * @path is not below it. A run of '/' counts as one, as for open(): the
+ * server joins a volume path given with a trailing '/' and the rest of the
+ * path with a second one.
+ */
+static const char *isobusfs_srv_fa_below_root(const char *path,
+					      const char *root)
+{
+	/* the last part of @root was a run of '/', skipped in @path too */
+	bool at_slash = false;
+
+	while (*root) {
+		if (*root == '/') {
+			if (*path != '/')
+				return NULL;
+			while (*root == '/')
+				root++;
+			while (*path == '/')
+				path++;
+			at_slash = true;
+			continue;
+		}
+
+		if (*path != *root)
+			return NULL;
+		path++;
+		root++;
+		at_slash = false;
+	}
+
+	if (!at_slash) {
+		if (*path != '/')
+			return NULL;
+		while (*path == '/')
+			path++;
+	}
+
+	return path;
+}
+
+static const char *
+isobusfs_srv_fa_given_path(const struct isobusfs_srv_volume *volume)
+{
+	return volume->given_path ? volume->given_path : volume->path;
+}
+
+/* is the directory of another manufacturer at @root on the way to @path? */
+static bool isobusfs_srv_fa_mfs_other(const char *path, const char *root,
+				      unsigned int own)
+{
+	const char *rest = isobusfs_srv_fa_below_root(path, root);
+	int code;
+
+	if (!rest)
+		return false;
+
+	code = isobusfs_srv_fa_mfs_code(rest, '/');
+
+	return code >= 0 && (unsigned int)code != own;
+}
+
+/*
+ * ISO/DIS 11783-13:2021 5.5: a client gets no access to the
+ * manufacturer-specific directory of another manufacturer code. That
+ * directory is at the root of a volume; a directory of that name deeper down
+ * is a plain directory. A volume can lie inside another one, so check the
+ * path below the root of each volume that holds it. The Linux path of the
+ * request, built with the volume path as resolved with realpath() and as
+ * given with --volume, is compared with both spellings of each volume path,
+ * a run of '/' as one. A removable volume that was not there at the start is
+ * resolved here; while that fails, its path does not exist, so no path
+ * through another volume reaches a file on it. The path of the request is not
+ * resolved itself: realpath() fails for a file that does not exist yet or a
+ * missing directory, which must be denied too. So a symlink or a bind mount
+ * inside a volume that no spelling of a volume path names, which only the
+ * operator can set up, is not seen. Nor is another spelling by the client: on
+ * a file system that ignores case or drops trailing dots, such as vfat, a
+ * client can spell the directory of a nested volume another way, so do not
+ * nest volumes there.
+ */
+bool isobusfs_srv_fa_mfs_denied(struct isobusfs_srv_priv *priv,
+				const struct isobusfs_srv_client *client,
+				const char *abs_path)
+{
+	unsigned int own = isobusfs_srv_client_mfr_code(client);
+	char linux_path[ISOBUSFS_SRV_MAX_PATH_LEN];
+	char given[ISOBUSFS_SRV_MAX_PATH_LEN];
+	struct isobusfs_srv_volume *volume;
+	size_t prefix_len;
+	int i;
+
+	for (i = 0; i < priv->volume_count; i++)
+		if (!priv->volumes[i].resolved)
+			isobusfs_srv_resolve_volume(&priv->volumes[i]);
+
+	/* an unknown volume or a bad path is left to the open */
+	volume = isobusfs_srv_find_volume(priv, abs_path, strlen(abs_path));
+	if (!volume ||
+	    isobusfs_path_to_linux_path(priv, abs_path, strlen(abs_path),
+					linux_path, sizeof(linux_path)) < 0)
+		return false;
+
+	/* the same path below the volume path as given; deny one too long */
+	prefix_len = strlen(volume->path);
+	if (prefix_len > strlen(linux_path))
+		prefix_len = strlen(linux_path);
+	if (snprintf(given, sizeof(given), "%s%s",
+		     isobusfs_srv_fa_given_path(volume),
+		     linux_path + prefix_len) >= (int)sizeof(given))
+		return true;
+
+	for (i = 0; i < priv->volume_count; i++) {
+		const struct isobusfs_srv_volume *vol = &priv->volumes[i];
+		const char *real = vol->path;
+		const char *as_given = isobusfs_srv_fa_given_path(vol);
+
+		if (isobusfs_srv_fa_mfs_other(linux_path, real, own) ||
+		    isobusfs_srv_fa_mfs_other(linux_path, as_given, own) ||
+		    isobusfs_srv_fa_mfs_other(given, real, own) ||
+		    isobusfs_srv_fa_mfs_other(given, as_given, own))
+			return true;
+	}
+
+	return false;
 }
 
 static int isobusfs_srv_fa_open_directory(struct isobusfs_srv_priv *priv,
@@ -518,7 +658,7 @@ static int isobusfs_srv_fa_open_file_req(struct isobusfs_srv_priv *priv,
 	uint8_t access_type;
 	size_t abs_path_len;
 	uint8_t handle = 0;
-	char *abs_path;
+	char *abs_path = NULL;
 	int ret = 0;
 
 	client = isobusfs_srv_get_client_by_msg(priv, msg);
@@ -565,7 +705,7 @@ static int isobusfs_srv_fa_open_file_req(struct isobusfs_srv_priv *priv,
 		isobusfs_srv_set_default_current_dir(priv, client);
 
 	/* Normalize provided string and convert it to absolute ISOBUS FS path */
-	ret = isobusfs_convert_relative_to_absolute(priv, client->current_dir,
+	ret = isobusfs_convert_relative_to_absolute(priv, client,
 						    name, dir_len,
 						    abs_path, abs_path_len);
 	if (ret < 0) {
@@ -576,6 +716,12 @@ static int isobusfs_srv_fa_open_file_req(struct isobusfs_srv_priv *priv,
 
 	pr_debug("< rx: Open File Request. from client 0x%2x: %.*s. Current directory: %s",
 		 client->addr, name_len, req->name, client->current_dir);
+
+	if (isobusfs_srv_fa_mfs_denied(priv, client, abs_path)) {
+		free(pattern);
+		error_code = ISOBUSFS_ERR_ACCESS_DENIED;
+		goto send_response;
+	}
 
 	volume = isobusfs_srv_find_volume(priv, abs_path, strlen(abs_path));
 
@@ -622,6 +768,7 @@ send_response:
 	pr_debug("> tx: Open File Response. Error code: %d (%s).", error_code,
 		 isobusfs_error_to_str(error_code));
 err:
+	free(abs_path);
 
 	return ret;
 }

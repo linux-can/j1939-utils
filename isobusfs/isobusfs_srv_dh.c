@@ -542,6 +542,17 @@ static int isobusfs_handle_relative_path(const char *rel_path,
 	if (*abs_path_pos >= abs_path_size - 1)
 		return -ENOMEM;
 
+	/*
+	 * Drop an empty segment: two backslashes in a row inside the path.
+	 * The path syntax has none, and the dot handling also skips repeated
+	 * backslashes. If kept, a ".." behind it would be a step for Linux
+	 * only, and "\\vol1\\..\x" would leave the volume.
+	 */
+	if (rel_path[*rel_path_pos] == '\\') {
+		*rel_path_pos += 1;
+		return 0;
+	}
+
 	/* Check for '.' or '..' followed by a backslash or at the end of the
 	 * string
 	 */
@@ -638,6 +649,11 @@ static int isobusfs_handle_path_prefix(const char *mfs_dir,
 		if (ret)
 			return ret;
 
+		/* drop empty segments here too, so that a "~\" behind them counts */
+		while (*rel_path_pos < rel_path_size &&
+		       rel_path[*rel_path_pos] == '\\')
+			*rel_path_pos += 1;
+
 		return isobusfs_handle_mfs_dir(mfs_dir, rel_path, rel_path_size,
 					       rel_path_pos, abs_path,
 					       abs_path_size, abs_path_pos);
@@ -676,18 +692,20 @@ static int isobusfs_handle_path_prefix(const char *mfs_dir,
 }
 
 int isobusfs_convert_relative_to_absolute(struct isobusfs_srv_priv *priv,
-					  const char *current_dir,
+					  const struct isobusfs_srv_client *client,
 					  const char *rel_path,
 					  size_t rel_path_size, char *abs_path,
 					  size_t abs_path_size)
 {
+	const char *current_dir = client->current_dir;
+	/* "MCMC", four digits and the NUL */
+	char mfs_dir[9];
 	size_t abs_path_pos = 0;
 	size_t rel_path_pos = 0;
 	size_t current_dir_len;
 	int ret;
 
-	if (!current_dir || !rel_path || !abs_path || !rel_path_size ||
-	    !abs_path_size)
+	if (!rel_path || !abs_path || !rel_path_size || !abs_path_size)
 		return -EINVAL;
 
 	ret = isobusfs_validate_path_chars(rel_path, rel_path_size);
@@ -700,7 +718,10 @@ int isobusfs_convert_relative_to_absolute(struct isobusfs_srv_priv *priv,
 	if (current_dir_len == 0)
 		return -EINVAL;
 
-	ret = isobusfs_handle_path_prefix(priv->mfs_dir, current_dir,
+	snprintf(mfs_dir, sizeof(mfs_dir), "MCMC%04u",
+		 isobusfs_srv_client_mfr_code(client));
+
+	ret = isobusfs_handle_path_prefix(mfs_dir, current_dir,
 					  current_dir_len,
 					  rel_path, rel_path_size,
 					  &rel_path_pos, abs_path,
@@ -767,14 +788,19 @@ static int isobusfs_srv_dh_ccd_res(struct isobusfs_srv_priv *priv,
 	pr_debug("< rx change current directory request from client 0x%2x: %.*s. Current directory: %s",
 		 client->addr, name_len, req->name, client->current_dir);
 	/* Normalize provided string and convert it to absolute ISOBUS FS path */
-	ret = isobusfs_convert_relative_to_absolute(priv, client->current_dir,
+	ret = isobusfs_convert_relative_to_absolute(priv, client,
 						    (char *)req->name, name_len,
 						    abs_path, abs_path_len);
 	if (ret < 0)
 		goto process_error;
 
 	pr_debug("converted relative to absolute ISOBUS FS internal path: %s", abs_path);
-	ret = isobusfs_check_current_dir_access(priv, abs_path, abs_path_len);
+	/* 5.5 and B.9, as for Open File: tell nothing about the directory */
+	if (isobusfs_srv_fa_mfs_denied(priv, client, abs_path))
+		ret = -EACCES;
+	else
+		ret = isobusfs_check_current_dir_access(priv, abs_path,
+							abs_path_len);
 process_error:
 	if (ret < 0) {
 		/* linux_error_to_isobusfs_error() can't distinguish between

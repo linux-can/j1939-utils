@@ -48,18 +48,44 @@ enum isobusfs_srv_fss_state {
 	ISOBUSFS_SRV_STATE_BUSY, /* send status with 200ms interval */
 };
 
+/*
+ * ISO/DIS 11783-13:2021 5.3.2: the last request with a TAN and its response.
+ * About 128 KiB, allocated with the first request with a TAN of a client.
+ * The whole request is kept, as error 46 (B.9) compares content and size.
+ */
+struct isobusfs_srv_last_req {
+	uint8_t req[ISOBUSFS_MAX_TRANSFER_LENGH];
+	size_t req_len;
+	uint8_t res[ISOBUSFS_MAX_TRANSFER_LENGH];
+	size_t res_len;
+};
+
 struct isobusfs_srv_client {
 	int sock;
 	struct timespec last_received;
 	uint8_t addr;
-	uint8_t tan;
+	/* NAME that claimed addr, 0 if unknown */
+	uint64_t name;
+	/* NULL until the first request with a TAN */
+	struct isobusfs_srv_last_req *last;
 	uint8_t version;
 	char current_dir[ISOBUSFS_SRV_MAX_PATH_LEN];
 };
 
+/* 5.5: the manufacturer code, bits 21 to 31 of the client's NAME */
+static inline unsigned int
+isobusfs_srv_client_mfr_code(const struct isobusfs_srv_client *client)
+{
+	return (client->name >> 21) & 0x7ff;
+}
+
 struct isobusfs_srv_volume {
 	char *name;
 	char *path;
+	/* the path as given with --volume, if realpath() changed it */
+	char *given_path;
+	/* path went through realpath(); stays set when the medium is removed */
+	bool resolved;
 	bool removable;
 	bool writeable;
 	int refcount;
@@ -106,7 +132,11 @@ struct isobusfs_srv_priv {
 
 	/* client related variables */
 	struct isobusfs_srv_client clients[ISOBUSFS_SRV_MAX_CLIENTS];
-	int clients_count;
+	/*
+	 * client whose request with a TAN is being executed, NULL otherwise;
+	 * isobusfs_srv_sendto() keeps what it sends for this client
+	 */
+	struct isobusfs_srv_client *tx_client;
 	struct isobusfs_buf_log tx_buf_log;
 
 	struct libj1939_cmn cmn;
@@ -115,8 +145,6 @@ struct isobusfs_srv_priv {
 	int volume_count;
 	int removable_volumes_count;
 	const char *default_volume;
-	/* manufacturer-specific directory */
-	char mfs_dir[9];
 	uint64_t local_name;
 
 	struct isobusfs_srv_handles handles[ISOBUSFS_SRV_MAX_OPENED_HANDLES];
@@ -129,6 +157,7 @@ int isobusfs_srv_send_error(struct isobusfs_srv_priv *priv,
 int isobusfs_srv_sendto(struct isobusfs_srv_priv *priv,
 			struct isobusfs_msg *msg, const void *buf,
 			size_t buf_size);
+int isobusfs_srv_resolve_volume(struct isobusfs_srv_volume *volume);
 
 /* isobusfs_srv_cm_fss.c */
 void isobusfs_srv_fss_init(struct isobusfs_srv_priv *priv);
@@ -141,6 +170,8 @@ void isobusfs_srv_remove_timeouted_clients(struct isobusfs_srv_priv *priv);
 void isobusfs_srv_init_clients(struct isobusfs_srv_priv *priv);
 struct isobusfs_srv_client *isobusfs_srv_get_client(
 		struct isobusfs_srv_priv *priv, uint8_t addr);
+struct isobusfs_srv_client *isobusfs_srv_get_client_of_name(
+		struct isobusfs_srv_priv *priv, uint8_t addr, uint64_t name);
 struct isobusfs_srv_client *isobusfs_srv_get_client_by_msg(
 		struct isobusfs_srv_priv *priv, struct isobusfs_msg *msg);
 
@@ -156,7 +187,7 @@ int isobusfs_path_to_linux_path(struct isobusfs_srv_priv *priv,
 int isobusfs_check_current_dir_access(struct isobusfs_srv_priv *priv,
 				      const char *path, size_t path_size);
 int isobusfs_convert_relative_to_absolute(struct isobusfs_srv_priv *priv,
-					  const char *current_dir,
+					  const struct isobusfs_srv_client *client,
 					  const char *rel_path,
 					  size_t rel_path_size, char *abs_path,
 					  size_t abs_path_size);
@@ -177,6 +208,9 @@ int isobusfs_srv_rx_cg_fa(struct isobusfs_srv_priv *priv,
 			  struct isobusfs_msg *msg);
 void isobusfs_srv_remove_client_from_handles(struct isobusfs_srv_priv *priv,
 					     struct isobusfs_srv_client *client);
+bool isobusfs_srv_fa_mfs_denied(struct isobusfs_srv_priv *priv,
+				const struct isobusfs_srv_client *client,
+				const char *abs_path);
 
 
 #endif /* ISOBUSFS_SRV_H */
