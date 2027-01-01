@@ -9,7 +9,11 @@
 #
 #   isobusfs-srv -i vcan0 -a 80 -v vol1:<this directory> \
 #	-v vol2:<this directory>/vol2 -w vol2 -d vol1
-#   isobusfs-cli -i vcan0 -a 90 -r 80, then the command "selftest"
+#   isobusfs-cli -i vcan0 -a 90 -r 80 --selftest
+#
+# Before the next selftest, run this script again in the same directory
+# and wait 10 s for the server to drop the client. The server can keep
+# running. The "File exists" messages of the script are harmless.
 #
 # With two volumes, the server needs the default volume -d.
 #
@@ -19,7 +23,8 @@
 #
 #   isobusfs_create_test_dirs.sh 1234
 #   j1939acd -r 0x90 0xa0a082019a400002 vcan0 &
-#   isobusfs-cli -i vcan0 -n 0xa0a082019a400002 -r 80
+#   sleep 2 # until j1939acd has claimed the address
+#   isobusfs-cli -i vcan0 -n 0xa0a082019a400002 -r 80 --selftest
 
 mkdir -p dir1/dir2/dir3/dir4
 mkdir -p dir1/dir2/dir3/dir5

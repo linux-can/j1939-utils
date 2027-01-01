@@ -342,6 +342,8 @@ static int isobusfs_cli_handle_periodic_tasks(struct isobusfs_priv *priv)
 	isobusfs_cli_fs_detect_timeout(priv);
 
 	isobusfs_cli_run_self_tests(priv);
+	if (priv->selftest_and_exit && !priv->run_selftest)
+		return ISOBUSFS_CLI_RET_EXIT;
 
 	isobusfs_cli_process_expired_events(priv);
 
@@ -567,6 +569,16 @@ static void isobusfs_cli_print_help(void)
 	       LOG_LEVEL_INFO);
 	printf("  --remote-address <remote_address_hex> or -r <remote_address_hex>\n");
 	printf("  --remote-name <remote_name_hex> or -m <remote_name_hex>\n");
+	printf("  --selftest (run the selftest without a prompt, then exit with status 1\n");
+	printf("    if a test failed; a skipped test is not a failure. It needs the\n");
+	printf("    volumes built by isobusfs_create_test_dirs.sh. Before the next run,\n");
+	printf("    build them again and wait 10 s for the server to drop this client,\n");
+	printf("    else a test can fail)\n");
+	printf("  --force (with --selftest: run the client removal test on any CAN\n");
+	printf("    interface, not only vcan or vxcan. It sends from the two addresses\n");
+	printf("    following the client address (-a) without an address claim: use it\n");
+	printf("    only where they are free. The test also checks choices of\n");
+	printf("    isobusfs-srv, so another server can fail it)\n");
 	printf("Note: Local address and local name are mutually exclusive\n");
 	printf("Note: Remote address and remote name are mutually exclusive\n");
 }
@@ -584,6 +596,8 @@ static int isobusfs_cli_parse_args(struct isobusfs_priv *priv, int argc, char *a
 	int level;
 	int opt;
 
+	/* long options without a short form, outside the char range */
+	enum { OPT_SELFTEST = 0x100, OPT_FORCE };
 	static struct option long_options[] = {
 		{"interface", required_argument, 0, 'i'},
 		{"interactive", no_argument, 0, 'I'},
@@ -592,6 +606,8 @@ static int isobusfs_cli_parse_args(struct isobusfs_priv *priv, int argc, char *a
 		{"log-level", required_argument, 0, 'l'},
 		{"remote-address", required_argument, 0, 'r'},
 		{"remote-name", required_argument, 0, 'm'},
+		{"selftest", no_argument, 0, OPT_SELFTEST},
+		{"force", no_argument, 0, OPT_FORCE},
 		{0, 0, 0, 0}
 	};
 
@@ -629,6 +645,12 @@ static int isobusfs_cli_parse_args(struct isobusfs_priv *priv, int argc, char *a
 		case 'I':
 			priv->interactive = true;
 			break;
+		case OPT_SELFTEST:
+			priv->selftest_and_exit = true;
+			break;
+		case OPT_FORCE:
+			priv->selftest_force = true;
+			break;
 		case 'l':
 			level = strtoul(optarg, NULL, 0);
 			if (level < LOG_LEVEL_ERROR || level > LOG_LEVEL_DEBUG)
@@ -645,6 +667,22 @@ static int isobusfs_cli_parse_args(struct isobusfs_priv *priv, int argc, char *a
 		pr_err("interface not specified");
 		isobusfs_cli_print_help();
 		return -EINVAL;
+	}
+
+	if (priv->selftest_force && !priv->selftest_and_exit) {
+		pr_err("--force needs --selftest");
+		isobusfs_cli_print_help();
+		return -EINVAL;
+	}
+
+	if (priv->selftest_and_exit) {
+		/* "--selftest force" must fail, not run without --force */
+		if (optind < argc) {
+			pr_err("unexpected argument \"%s\"", argv[optind]);
+			isobusfs_cli_print_help();
+			return -EINVAL;
+		}
+		priv->interactive = false;
 	}
 
 	if ((local_address_set && local_name_set) ||
@@ -691,10 +729,16 @@ int main(int argc, char *argv[])
 	else
 		pr_debug("starting client\n");
 
+	if (priv->selftest_and_exit)
+		isobusfs_cli_start_self_tests(priv, priv->selftest_force);
+
 	while (1) {
 		ret = isobusfs_cli_process_events_and_tasks(priv);
 		if (ret == ISOBUSFS_CLI_RET_EXIT) {
-			ret = 0;
+			if (priv->selftest_and_exit && priv->selftest_failures)
+				ret = EXIT_FAILURE;
+			else
+				ret = 0;
 			break;
 		}
 		if (ret)

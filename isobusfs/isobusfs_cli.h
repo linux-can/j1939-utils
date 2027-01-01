@@ -91,6 +91,10 @@ struct isobusfs_priv {
 	bool run_selftest;
 	/* run the client removal test on any CAN interface */
 	bool selftest_force;
+	/* run the selftest once and exit, set by --selftest */
+	bool selftest_and_exit;
+	/* number of failed tests of the last run */
+	unsigned int selftest_failures;
 
 	struct sockaddr_can sockname;
 	struct sockaddr_can peername;
