@@ -459,6 +459,7 @@ int isobusfs_recv_err(int sock, struct isobusfs_err_msg *emsg)
 void isobusfs_send_nack(int sock, struct isobusfs_msg *msg)
 {
 	struct sockaddr_can addr = msg->peername;
+	pgn_t pgn = addr.can_addr.j1939.pgn;
 	struct isobusfs_nack nack;
 	int ret;
 
@@ -466,8 +467,9 @@ void isobusfs_send_nack(int sock, struct isobusfs_msg *msg)
 	nack.group_function = msg->buf[0];
 	memset(&nack.reserved[0], 0xff, sizeof(nack.reserved));
 	nack.address_nack = addr.can_addr.j1939.addr;
-	memcpy(&nack.pgn_nack[0], &addr.can_addr.j1939.pgn,
-		sizeof(nack.pgn_nack));
+	nack.pgn_nack[0] = pgn & 0xff;
+	nack.pgn_nack[1] = (pgn >> 8) & 0xff;
+	nack.pgn_nack[2] = (pgn >> 16) & 0xff;
 
 	addr.can_addr.j1939.pgn = ISOBUS_PGN_ACK;
 	ret = sendto(sock, &nack, sizeof(nack), MSG_DONTWAIT,
