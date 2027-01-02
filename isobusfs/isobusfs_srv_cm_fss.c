@@ -79,8 +79,8 @@ static unsigned int isobusfs_srv_fss_get_rate(struct isobusfs_srv_priv *priv)
  * isobusfs_srv_fss_send - Send periodic File Server Status messages
  * @priv: Pointer to the private data structure of the ISOBUS file server
  *
- * Returns: 0 if the message was sent successfully, a negative error code
- * otherwise.
+ * Returns: 0 if the message was sent, is not due yet or will be retried at the
+ * next interval, a negative error code otherwise.
  */
 int isobusfs_srv_fss_send(struct isobusfs_srv_priv *priv)
 {
@@ -110,12 +110,13 @@ int isobusfs_srv_fss_send(struct isobusfs_srv_priv *priv)
 	if (ret < 0) {
 		ret = -errno;
 		pr_warn("Failed to send FS status message, error code: %d (%s)",
-			ret, strerror(ret));
-		return ret;
+			ret, strerror(-ret));
+		if (!isobusfs_send_error_is_temporary(ret))
+			return ret;
+	} else {
+		pr_debug("> tx FS status: 0x%02x, opened files: %d",
+			 priv->st.status, priv->st.num_open_files);
 	}
-
-	pr_debug("> tx FS status: 0x%02x, opened files: %d",
-		 priv->st.status, priv->st.num_open_files);
 
 	/* Calculate time for the next status message */
 	next_msg_rate = isobusfs_srv_fss_get_rate(priv);

@@ -54,6 +54,65 @@ void isobusfs_print_log_buffer(void)
 	printf("\n---- Log Buffer End ----\n");
 }
 
+/* Length of the valid UTF-8 character at str, 1 for any other byte */
+static size_t isobusfs_utf8_char_len(const char *str)
+{
+	const unsigned char *s = (const unsigned char *)str;
+	size_t len, i;
+
+	if (s[0] >= 0xc2 && s[0] <= 0xdf)
+		len = 2;
+	else if (s[0] >= 0xe0 && s[0] <= 0xef)
+		len = 3;
+	else if (s[0] >= 0xf0 && s[0] <= 0xf4)
+		len = 4;
+	else
+		return 1;
+
+	for (i = 1; i < len; i++) {
+		if ((s[i] & 0xc0) != 0x80)
+			return 1;
+	}
+
+	/* not valid: longer than needed, surrogates, above U+10FFFF */
+	if ((s[0] == 0xe0 && s[1] < 0xa0) || (s[0] == 0xed && s[1] > 0x9f) ||
+	    (s[0] == 0xf0 && s[1] < 0x90) || (s[0] == 0xf4 && s[1] > 0x8f))
+		return 1;
+
+	return len;
+}
+
+/*
+ * Replace control characters. Messages contain names received from the bus,
+ * which must not reach the terminal as escape sequences or fake a new log
+ * line. One line break at the end is kept, it belongs to the message.
+ */
+static void isobusfs_log_sanitize(char *str)
+{
+	size_t len = strlen(str);
+	size_t char_len;
+	size_t i;
+
+	if (len && str[len - 1] == '\n')
+		len--;
+
+	for (i = 0; i < len; i += char_len) {
+		unsigned char c = str[i];
+
+		char_len = isobusfs_utf8_char_len(&str[i]);
+
+		if (char_len == 1) {
+			/* ASCII control characters and single C1 bytes */
+			if ((c < 0x20 && c != '\t') || (c >= 0x7f && c <= 0x9f))
+				str[i] = '?';
+		} else if (c == 0xc2 && (str[i + 1] & 0xe0) == 0x80) {
+			/* U+0080 to U+009F, C1 control characters in UTF-8 */
+			str[i] = '?';
+			str[i + 1] = '?';
+		}
+	}
+}
+
 void isobusfs_log(log_level_t level, const char *fmt, ...)
 {
 	char complete_log_entry[LOG_ENTRY_MAX_SIZE];
@@ -99,9 +158,12 @@ void isobusfs_log(log_level_t level, const char *fmt, ...)
 	va_start(args, fmt);
 	vsnprintf(log_entry, sizeof(log_entry), fmt, args);
 	va_end(args);
+	isobusfs_log_sanitize(log_entry);
 
 	snprintf(complete_log_entry, sizeof(complete_log_entry),
 		 "[%.40s] [%.10s]: %.150s", time_buffer, level_str, log_entry);
+	/* the limit of 150 bytes can cut a UTF-8 character */
+	isobusfs_log_sanitize(complete_log_entry);
 
 	if (interactive_mode) {
 		add_log_to_buffer(complete_log_entry);
@@ -397,6 +459,7 @@ int isobusfs_recv_err(int sock, struct isobusfs_err_msg *emsg)
 void isobusfs_send_nack(int sock, struct isobusfs_msg *msg)
 {
 	struct sockaddr_can addr = msg->peername;
+	pgn_t pgn = addr.can_addr.j1939.pgn;
 	struct isobusfs_nack nack;
 	int ret;
 
@@ -404,8 +467,9 @@ void isobusfs_send_nack(int sock, struct isobusfs_msg *msg)
 	nack.group_function = msg->buf[0];
 	memset(&nack.reserved[0], 0xff, sizeof(nack.reserved));
 	nack.address_nack = addr.can_addr.j1939.addr;
-	memcpy(&nack.pgn_nack[0], &addr.can_addr.j1939.pgn,
-		sizeof(nack.pgn_nack));
+	nack.pgn_nack[0] = pgn & 0xff;
+	nack.pgn_nack[1] = (pgn >> 8) & 0xff;
+	nack.pgn_nack[2] = (pgn >> 16) & 0xff;
 
 	addr.can_addr.j1939.pgn = ISOBUS_PGN_ACK;
 	ret = sendto(sock, &nack, sizeof(nack), MSG_DONTWAIT,
@@ -437,7 +501,8 @@ void isobusfs_dump_tx_data(const struct isobusfs_buf_log *buffer)
 
 	for (i = 0; i < ISOBUSFS_MAX_BUF_ENTRIES; ++i) {
 		const struct isobusfs_buf *entry = &buffer->entries[i];
-		char data_str[ISOBUSFS_MIN_TRANSFER_LENGH * 3] = {0};
+		/* "XX " for each byte and the terminating NUL */
+		char data_str[ISOBUSFS_MIN_TRANSFER_LENGH * 3 + 1] = {0};
 		uint j;
 
 		for (j = 0; j < ISOBUSFS_MIN_TRANSFER_LENGH; ++j)
@@ -467,6 +532,28 @@ int isobusfs_sendto(int sock, const void *data, size_t len,
 	}
 
 	return 0;
+}
+
+/*
+ * isobusfs_send_error_is_temporary - Check if a failed send can be retried
+ * @err: negative errno value of the failed send
+ *
+ * -EADDRNOTAVAIL is reported while the own NAME or the NAME of the receiver has
+ * no address, for example after another node claimed the address. -EAGAIN,
+ * -EBUSY, -ENOBUFS and -ENOMEM mean that buffers are short or the stack is busy.
+ */
+bool isobusfs_send_error_is_temporary(int err)
+{
+	switch (err) {
+	case -EADDRNOTAVAIL:
+	case -EAGAIN:
+	case -EBUSY:
+	case -ENOBUFS:
+	case -ENOMEM:
+		return true;
+	default:
+		return false;
+	}
 }
 
 /* wrapper for send() */

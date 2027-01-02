@@ -297,6 +297,7 @@ void isobusfs_dump_tx_data(const struct isobusfs_buf_log *buffer);
 int isobusfs_sendto(int sock, const void *data, size_t len,
 		    const struct sockaddr_can *addr,
 		    struct isobusfs_buf_log *isobusfs_tx_buffer);
+bool isobusfs_send_error_is_temporary(int err);
 int isobusfs_send(int sock, const void *data, size_t len,
 		  struct isobusfs_buf_log *isobusfs_tx_buffer);
 

@@ -191,9 +191,9 @@ isobusfs_cli_get_handle_seek_file_sent(struct isobusfs_priv *priv,
 	int ret;
 
 	if (isobusfs_cli_int_is_error(priv, 0, res->error_code, res->tan) ||
-	    res->position != ctx->offset) {
-		pr_int("Error: Failed to seek file on server, error code: %d, position: %d\n",
-		       res->error_code, res->position);
+	    le32toh(res->position) != ctx->offset) {
+		pr_int("Error: Failed to seek file on server, error code: %d, position: %u\n",
+		       res->error_code, le32toh(res->position));
 		ctx->state = ISOBUSFS_CLI_GET_STATE_ERROR;
 		return;
 	}
@@ -307,6 +307,8 @@ static void isobusfs_cli_get_free_ctx(struct isobusfs_cli_get_context *ctx)
 	if (ctx->local_file)
 		fclose(ctx->local_file);
 
+	free(ctx->remote_path);
+	free(ctx->local_path);
 	free(ctx);
 }
 
@@ -538,8 +540,10 @@ isobusfs_cli_ls_handle_open_dir_sent(struct isobusfs_priv *priv,
 							 ISOBUSFS_FA_SEEK_SET,
 							 ctx->offset,
 							 cb, ctx);
-	if (ret)
+	if (ret) {
 		pr_int("Failed to send seek file request: %i\n", ret);
+		goto error;
+	}
 
 	ctx->state = ISOBUSFS_CLI_LS_STATE_SEEK_DIR_SENT;
 
@@ -645,6 +649,8 @@ bool isobusfs_cli_extract_directory_entry(const uint8_t *buffer,
 {
 	size_t entry_total_len, copy_len;
 	uint8_t filename_length;
+	__le16 date, time;
+	__le32 size;
 
 	if (*pos + 2 > buffer_length) {
 		pr_int("Error: Incomplete data in buffer\n");
@@ -681,12 +687,16 @@ bool isobusfs_cli_extract_directory_entry(const uint8_t *buffer,
 	*attributes = buffer[*pos];
 	(*pos)++;
 
-	*file_date = le16toh(*(__le16 *)(buffer + *pos));
-	*pos += 2;
-	*file_time = le16toh(*(__le16 *)(buffer + *pos));
-	*pos += 2;
-	*file_size = le32toh(*(__le32 *)(buffer + *pos));
-	*pos += 4;
+	/* The name has a variable length, so these fields can be unaligned */
+	memcpy(&date, buffer + *pos, sizeof(date));
+	*file_date = le16toh(date);
+	*pos += sizeof(date);
+	memcpy(&time, buffer + *pos, sizeof(time));
+	*file_time = le16toh(time);
+	*pos += sizeof(time);
+	memcpy(&size, buffer + *pos, sizeof(size));
+	*file_size = le32toh(size);
+	*pos += sizeof(size);
 
 	return true;
 }
@@ -820,8 +830,10 @@ isobusfs_cli_ls_handle_read_dir_sent(struct isobusfs_priv *priv,
 							 ctx->handle, 0,
 							 ctx->offset,
 							 cb, ctx);
-	if (ret)
+	if (ret) {
 		pr_int("Failed to send seek file request: %i\n", ret);
+		goto error;
+	}
 
 	ctx->state = ISOBUSFS_CLI_LS_STATE_SEEK_DIR_SENT;
 
@@ -1099,7 +1111,7 @@ static int cmd_pwd(struct isobusfs_priv *priv, const char *options)
 				       isobusfs_cli_int_pwd_state, NULL);
 	if (ret) {
 		pr_int("Error: Unable to send Get Current Dir request.\n");
-		return ret;
+		return 0;
 	}
 	priv->int_busy = true;
 
